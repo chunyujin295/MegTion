@@ -84,13 +84,13 @@ module.exports = async function smoke(deps) {
       await script(getPanel(), 'document.querySelector(".library-layout") !== null'));
     mark('Library initialized with a real native window');
 
-    const demo = addNote({ title: '今日清单', body, appearance: { color: '#FFEDBB', paper: true } });
+    const demo = addNote({ title: '今日清单', body, appearance: { color: '#FFEDBB' } });
     const note = notes.get(demo.id).window;
     await waitFor('new note reveals Explorer desktop and becomes visible', async () => native.visible(note) &&
       await script(note, '!!document.querySelector(".tiptap table") && !!document.querySelector(".tiptap pre")'));
     mark('New note reveals the desktop from the library and renders a table and code block');
-    let layout = await script(note, '({ paper: document.querySelector(".note").classList.contains("paper"), radius: getComputedStyle(document.querySelector(".note")).borderRadius, title: document.querySelector(".note-title").value, resizers: document.querySelectorAll(".resize-edge").length })');
-    assert.deepEqual(layout, { paper: true, radius: '0px', title: '今日清单', resizers: 8 });
+    const layout = await script(note, '({ radius: getComputedStyle(document.querySelector(".note")).borderRadius, title: document.querySelector(".note-title").value, resizers: document.querySelectorAll(".resize-edge").length })');
+    assert.deepEqual(layout, { radius: '0px', title: '今日清单', resizers: 8 });
     fs.writeFileSync(path.join(store.directory, 'note.png'), (await note.webContents.capturePage()).toPNG());
 
     await script(note, 'document.querySelector(".tiptap").focus(); document.execCommand("insertText", false, "已编辑 ");');

@@ -3,6 +3,7 @@
 const koffi = require('koffi');
 const user32 = koffi.load('user32.dll');
 const dwmapi = koffi.load('dwmapi.dll');
+const gdi32 = koffi.load('gdi32.dll');
 const getForeground = user32.func('uintptr_t GetForegroundWindow()');
 const getDesktop = user32.func('uintptr_t GetDesktopWindow()');
 const getShell = user32.func('uintptr_t GetShellWindow()');
@@ -24,6 +25,16 @@ const getWallpaper = user32.func('bool SystemParametersInfoW(uint32_t action, ui
 const WinEvent = koffi.proto('void __stdcall WinEvent(uintptr_t hook, uint32_t event, uintptr_t window, int object, int child, uint32_t thread, uint32_t time)');
 const onWinEvent = user32.func('uintptr_t SetWinEventHook(uint32_t first, uint32_t last, uintptr_t module, WinEvent *callback, uint32_t pid, uint32_t tid, uint32_t flags)');
 const unhookWinEvent = user32.func('bool UnhookWinEvent(uintptr_t hook)');
+const LogFont = koffi.struct('MagTionLogFont', {
+  height: 'long', width: 'long', escapement: 'long', orientation: 'long', weight: 'long',
+  italic: 'uint8_t', underline: 'uint8_t', strikeOut: 'uint8_t', charSet: 'uint8_t',
+  outPrecision: 'uint8_t', clipPrecision: 'uint8_t', quality: 'uint8_t', pitchAndFamily: 'uint8_t',
+  faceName: koffi.array('char16_t', 32)
+});
+const FontEnum = koffi.proto('int __stdcall MagTionFontEnum(MagTionLogFont *font, void *metrics, uint32_t type, intptr_t data)');
+const enumFontFamilies = gdi32.func('int EnumFontFamiliesExW(uintptr_t dc, MagTionLogFont *query, MagTionFontEnum *callback, intptr_t data, uint32_t flags)');
+const getDeviceContext = user32.func('uintptr_t GetDC(uintptr_t window)');
+const releaseDeviceContext = user32.func('int ReleaseDC(uintptr_t window, uintptr_t dc)');
 
 const classBuffer = Buffer.alloc(512);
 const dword = Buffer.alloc(4);
@@ -92,6 +103,22 @@ function wallpaperPath() {
     ? buffer.toString('utf16le').split('\0', 1)[0] : '';
 }
 
+function fontFamilies() {
+  const dc = getDeviceContext(0);
+  if (!dc) return [];
+  const families = new Set();
+  try {
+    enumFontFamilies(dc, { charSet: 1 }, font => {
+      const name = koffi.decode(font, LogFont).faceName.trim();
+      if (name && !name.startsWith('@')) families.add(name);
+      return 1;
+    }, 0, 0);
+    return [...families];
+  } finally {
+    releaseDeviceContext(0, dc);
+  }
+}
+
 const rectBuffer = Buffer.alloc(16);
 const positionFlags = 0x0013; // SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
 const topmost = BigInt.asUintN(64, -1n);
@@ -114,7 +141,7 @@ function revealPastExplorer(window) {
 }
 
 module.exports = {
-  foregroundKind, watchForeground, showDesktopShortcut, wallpaperPath, handleOf, revealPastExplorer,
+  foregroundKind, watchForeground, showDesktopShortcut, wallpaperPath, fontFamilies, handleOf, revealPastExplorer,
   foregroundHandle: () => toHandle(getForeground()), shellHandle: () => toHandle(getShell()), classOf, setForeground,
   raiseInactive: window => setWindowPos(handleOf(window), 0, 0, 0, 0, 0, positionFlags),
   visible: window => isVisible(handleOf(window)) && !isIconic(handleOf(window)),

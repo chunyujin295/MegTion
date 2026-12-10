@@ -37,6 +37,7 @@ client_to_screen = api(user, "ClientToScreen", W.BOOL, W.HWND, C.POINTER(W.POINT
 get_dpi = api(user, "GetDpiForWindow", W.UINT, W.HWND)
 set_pos = api(user, "SetWindowPos", W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
 get_style = api(user, "GetWindowLongPtrW", C.c_ssize_t, W.HWND, C.c_int)
+send_message = api(user, "SendMessageW", C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 get_cursor = api(user, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
 move_cursor = api(user, "SetCursorPos", W.BOOL, C.c_int, C.c_int)
 mouse = api(user, "mouse_event", None, W.DWORD, W.DWORD, W.DWORD, W.DWORD, C.c_size_t)
@@ -71,10 +72,52 @@ def hit(x, y):
     return root_of(window_at(W.POINT(x, y)), 2)
 
 
+def click(x, y):
+    move_cursor(x, y)
+    mouse(2, 0, 0, 0, 0)
+    mouse(4, 0, 0, 0, 0)
+
+
+def drag(x, y, step_x, step_y):
+    move_cursor(x, y)
+    time.sleep(.09)
+    mouse(2, 0, 0, 0, 0)
+    try:
+        for step in range(1, 7):
+            move_cursor(x + step * step_x, y + step * step_y)
+            time.sleep(.04)
+    finally:
+        mouse(4, 0, 0, 0, 0)
+
+
+def verify_drag_stays_visible(card):
+    left, top, _, _ = rect(card)
+    scale = get_dpi(card) / 96
+    x, y = left + round(17 * scale), top + round(22 * scale)
+    move_cursor(x, y)
+    time.sleep(.09)
+    mouse(2, 0, 0, 0, 0)
+    try:
+        time.sleep(.35)  # Let the desktop stack update after the card receives focus.
+        for offset in (24, 48, 24, 0):
+            move_cursor(x + offset, y)
+            wait("the held note moves with the pointer", lambda: rect(card)[0] == left + offset, duration=1)
+            assert hit(left + offset + 35, top + 76) == card, "Note dropped behind the desktop during the drag"
+    finally:
+        mouse(4, 0, 0, 0, 0)
+    time.sleep(.15)
+
+
 def rect(hwnd):
     value = W.RECT()
     assert get_rect(hwnd, C.byref(value))
     return value.left, value.top, value.right, value.bottom
+
+
+def client_rect(hwnd):
+    bounds, origin = W.RECT(), W.POINT()
+    assert get_client(hwnd, C.byref(bounds)) and client_to_screen(hwnd, C.byref(origin))
+    return origin.x, origin.y, origin.x + bounds.right, origin.y + bounds.bottom
 
 
 def wait(description, condition, duration=8):
@@ -146,35 +189,42 @@ def main():
         card = wait("Rust/WebView2 card constructed", lambda: named_window("MagTionDesktopCard", "今日清单", process.pid))
         backing = wait("native acrylic backing constructed", lambda: window("MagTionFrostBacking", process.pid))
         left, top, right, bottom = rect(card)
-        assert rect(backing)[0] > left and rect(backing)[1] > top
+        assert client_rect(card) == rect(card), "Native card has an invisible window border"
+        wait("frost reaches all four card edges", lambda: client_rect(backing) == rect(card))
         wait("the actual mouse can reach the visible card", lambda: hit(left + 31, top + 42) == card)
         assert not get_style(card, -20) & 8
+        assert send_message(card, 0x007F, 0, 0) and send_message(card, 0x007F, 1, 0), "Native card icons are missing"
         time.sleep(.6)
         ImageGrab.grab(bbox=rect(card), all_screens=True).save(directory / "desktop-card.png")
         print("PASS: WebView2 note and acrylic HWND visible and non-topmost", flush=True)
+        verify_drag_stays_visible(card)
+        left, top, right, bottom = rect(card)
+        print("PASS: a focused note stays visible while dragged over the desktop", flush=True)
 
         ordinary = tk.Tk()
-        ordinary.geometry(f"190x130+{left + 160}+{top + 55}")
+        ordinary.geometry(f"190x390+{left + 160}+{top + 55}")
         ordinary.configure(background="#306dc6")
+        background = tk.Toplevel(ordinary)
+        background.geometry(f"170x130+{left + 245}+{top + 100}")
+        background.configure(background="#416951")
         ordinary.update()
+        background_window = root_of(background.winfo_id(), 2)
         ordinary.focus_force()
         ordinary.update()
         normal_window = root_of(ordinary.winfo_id(), 2)
         set_focus(normal_window)
         wait("overlapping ordinary window foreground", lambda: foreground() == normal_window)
         wait("covered point belongs to ordinary window", lambda: hit(left + 205, top + 90) == normal_window)
+        wait("an inactive application window covers the overlapping note", lambda: hit(left + 380, top + 151) == background_window)
         assert hit(left + 35, top + 76) == card, "An exposed part of the note was hidden"
-        move_cursor(left + 36, top + 75)
-        mouse(2, 0, 0, 0, 0)
-        mouse(4, 0, 0, 0, 0)
+        click(left + 36, top + 75)
         time.sleep(.45)
         assert hit(left + 205, top + 90) == normal_window, "Clicking an exposed note raised it over the other app"
+        assert hit(left + 380, top + 151) == background_window, "Note activation raised it over the inactive window"
         assert hit(left + 35, top + 76) == card
         ImageGrab.grab(bbox=rect(card), all_screens=True).save(directory / "partial-coverage.png")
         print("PASS: normal foreground covers only the overlapping section, even after clicking the exposed note", flush=True)
-        move_cursor(left + 74, top + 125)
-        mouse(2, 0, 0, 0, 0)
-        mouse(4, 0, 0, 0, 0)
+        click(left + 74, top + 125)
         time.sleep(.15)
         type_character("Z")
         wait("editing the visible WebView updates its Markdown file",
@@ -189,11 +239,15 @@ def main():
 
         wait("Win+D exposes the area previously covered by the ordinary window",
              lambda: desktop_hit(card))
+        show(background_window, 4)
         show(normal_window, 9)
         set_focus(normal_window)
-        wait("switching back restores the normal layer", lambda: desktop_hit(normal_window))
+        ordinary.update()
+        click(left + 210, top + 425)
+        wait("switching back restores both ordinary windows above the note",
+             lambda: desktop_hit(normal_window) and hit(left + 380, top + 151) == background_window)
         assert hit(left + 35, top + 76) == card
-        print("PASS: Win+D reveals the card and switching back preserves partial occlusion", flush=True)
+        print("PASS: Win+D reveals the card and switching back restores foreground and background occlusion", flush=True)
         ordinary.destroy()
         ordinary = None
 
@@ -203,6 +257,9 @@ def main():
                         lambda: named_window("MagTionDesktopCard", "Smoke backdrop", process.pid))
         lower = rect(underlay)
         assert hit(650, 460) == underlay, "Opaque test source is not present outside the frosted note"
+        # The right edge of the lower note is exposed and should be blue up to its border.
+        edge = ImageGrab.grab(bbox=(lower[2] - 4, lower[3] - 20, lower[2] - 3, lower[3] - 19), all_screens=True)
+        assert edge.getpixel((0, 0))[:3] == (25, 56, 247), "Opaque card has a transparent margin"
         mid = left + 220
         sample_y = bottom - 50
         initial = ImageGrab.grab(bbox=(mid - 35, sample_y - 2, mid + 36, sample_y + 3), all_screens=True)
@@ -223,26 +280,39 @@ def main():
         print("PASS: DWM frost tracks changing backdrop pixels while the note stays still", flush=True)
 
         before = rect(card)
-        client, origin = W.RECT(), W.POINT()
-        assert get_client(card, C.byref(client)) and client_to_screen(card, C.byref(origin))
+        _, _, client_right, client_bottom = client_rect(card)
         scale = get_dpi(card) / 96
-        resize_x = origin.x + client.right - round(11.5 * scale)
-        resize_y = origin.y + client.bottom - round(13.5 * scale)
+        resize_x = client_right - round(5 * scale)
+        resize_y = client_bottom - round(5 * scale)
         wait("resize corner is clickable", lambda: hit(resize_x, resize_y) == card)
-        move_cursor(resize_x, resize_y)
-        time.sleep(.09)
-        mouse(2, 0, 0, 0, 0)
-        try:
-            for step in range(1, 8):
-                move_cursor(resize_x + step * 7, resize_y + step * 5)
-                time.sleep(.04)
-        finally:
-            mouse(4, 0, 0, 0, 0)
+        drag(resize_x, resize_y, 8, 6)
         wait("physical resize changes the native window", lambda: rect(card)[2] >= before[2] + 35)
         resized = rect(card)
         assert resized[0] == before[0] and resized[1] == before[1] and resized[3] > before[3]
-        assert rect(backing)[2] > before[2]
+        wait("frost follows the resized card", lambda: client_rect(backing) == resized)
         print("PASS: mouse resize follows the edge and resizes the live frost with the card", flush=True)
+
+        def saved_note():
+            notes = json.loads((directory / "state.json").read_text(encoding="utf-8"))["notes"]
+            return next(note for note in notes if note["title"] == "今日清单")
+
+        wait("resizing finishes before the next mouse action",
+             lambda: saved_note()["bounds"]["width"] == resized[2] - resized[0])
+        assert "paper" not in saved_note()["appearance"], "Obsolete appearance flag was saved"
+        click(resized[2] - round(52 * scale), resized[1] + round(22 * scale))
+        wait("fold button collapses the card", lambda: rect(card)[3] - rect(card)[1] < 80 * scale)
+        folded = rect(card)
+        drag((folded[0] + folded[2]) // 2, (folded[1] + folded[3]) // 2, 7, 5)
+        wait("dragging over the folded title moves the card and saves its position",
+             lambda: saved_note()["bounds"]["x"] >= folded[0] + 25)
+        moved = rect(card)
+        assert moved[1] >= folded[1] + 20 and moved[3] - moved[1] == folded[3] - folded[1]
+
+        click(moved[2] - round(52 * scale), moved[1] + round(22 * scale))
+        wait("expand button restores the card from its new position",
+             lambda: rect(card)[3] - rect(card)[1] == resized[3] - resized[1])
+        assert rect(card)[:2] == moved[:2]
+        print("PASS: the folded title area drags the note and the expand button still works", flush=True)
     finally:
         if ordinary is not None:
             ordinary.destroy()

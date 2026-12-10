@@ -17,14 +17,13 @@ internal sealed class NoteWindow : Window
     private static readonly Brush Texture = CreateTexture();
     private readonly Note note;
     private readonly DesktopApp app;
-    private readonly Border sheet = new();
+    private readonly Border sheet = new() { BorderThickness = new Thickness(1), BorderBrush = Ui.Brush("#27FFFFFF") };
     private readonly Border backdrop = new();
-    private readonly Border grain = new();
+    private readonly Border grain = new() { Opacity = .17, IsHitTestVisible = false };
     private readonly DockPanel header = new();
     private readonly TextBox title = new();
     private readonly Button foldButton;
     private readonly Button moreButton;
-    private readonly Border tape;
     private readonly TextBlock resizeMark;
     private Popup? options;
     private MarkdownEditor? editor;
@@ -109,15 +108,6 @@ internal sealed class NoteWindow : Window
         };
         header.Children.Add(title);
 
-        tape = new Border
-        {
-            Width = 60, Height = 12, CornerRadius = new CornerRadius(0),
-            Background = new LinearGradientBrush(Color.FromArgb(230, 254, 225, 172), Color.FromArgb(191, 220, 179, 111), 90),
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 1, 0, 0), RenderTransform = new RotateTransform(-3, 30, 6),
-            IsHitTestVisible = false
-        };
-        root.Children.Add(tape);
         resizeMark = Ui.Text("◢", 9);
         resizeMark.HorizontalAlignment = HorizontalAlignment.Right;
         resizeMark.VerticalAlignment = VerticalAlignment.Bottom;
@@ -246,12 +236,7 @@ internal sealed class NoteWindow : Window
             if (child is Control control) control.Foreground = ink;
         title.FontSize = 13 * style.TextScale / 100d;
         sheet.Background = Ui.Brush(Color.FromArgb(alpha, color.R, color.G, color.B));
-        sheet.BorderThickness = style.Paper ? new Thickness(1, 1, 1, 2) : new Thickness(1);
-        sheet.BorderBrush = Ui.Brush(style.Paper ? "#465F4826" : "#27FFFFFF");
-        grain.Background = style.Paper || (style.Frosted && alpha < 255) ? Texture : null;
-        grain.Opacity = style.Paper ? .23 : .17;
-        grain.IsHitTestVisible = false;
-        tape.Visibility = style.Paper ? Visibility.Visible : Visibility.Collapsed;
+        grain.Background = style.Frosted && alpha < 255 ? Texture : null;
         resizeMark.Visibility = note.Folded ? Visibility.Collapsed : Visibility.Visible;
         if (displayScale != style.TextScale)
         {

@@ -62,7 +62,7 @@ internal static class Program
         };
         var state = new NoteState { Notes = [note] };
         state.Defaults.TextScale = 125;
-        state.Defaults.Paper = true;
+        state.Defaults.Frosted = true;
         using (var store = new NoteStore(directory))
         {
             store.Save(NoteStore.Snapshot(state, [note.Id]));
@@ -74,7 +74,7 @@ internal static class Program
             var saved = store.Load();
             Check(saved.Notes.Count == 1 && saved.Notes[0].Markdown == Markdown, "exact Markdown round trip");
             Check(saved.Notes[0].Archived && saved.Notes[0].Bounds.Width == 420, "trash and dimensions survive restart");
-            Check(saved.Defaults.TextScale == 125 && saved.Defaults.Paper, "default style persists");
+            Check(saved.Defaults.TextScale == 125 && saved.Defaults.Frosted, "default style persists");
             File.WriteAllText(Path.Combine(directory, "state.json"), "{ invalid");
             Check(store.Load().Notes.Single().Title == "烟雾测试", "recover prior metadata");
             store.Save(NoteStore.Snapshot(state, []));
@@ -143,7 +143,7 @@ internal static class Program
         const string code = "\r\n## 有表格\r\n\r\n| 名称 | 值 |\r\n| --- | --- |\r\n| 表格 | √ |\r\n";
         File.WriteAllText(path, code);
         var imported = desktop.ImportFile(path);
-        Check(imported.Markdown == code && imported.Appearance.TextScale == 125 && imported.Appearance.Paper, "import exact source and apply defaults");
+        Check(imported.Markdown == code && imported.Appearance.TextScale == 125 && imported.Appearance.Frosted, "import exact source and apply defaults");
         desktop.Trash(imported);
         desktop.ExportFile(imported, path);
         Check(File.ReadAllText(path) == code && imported.Archived, "export exact source from trash");

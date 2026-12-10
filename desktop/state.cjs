@@ -4,7 +4,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const defaults = Object.freeze({ color: '#FFEDBB', opacity: 100, textScale: 100, frosted: false, paper: false });
+const defaults = Object.freeze({ color: '#FFEDBB', opacity: 100, textScale: 100, frosted: false });
 const canonicalId = value => typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(value)
   ? value.toLowerCase() : null;
 const clamp = (value, min, max, fallback) => Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
@@ -12,10 +12,17 @@ const clamp = (value, min, max, fallback) => Number.isFinite(value) ? Math.max(m
 function appearance(value = {}) {
   return {
     color: typeof value?.color === 'string' && /^#[\da-f]{6}$/i.test(value.color) ? value.color.toUpperCase() : defaults.color,
-    opacity: clamp(value?.opacity, 30, 100, 100),
+    opacity: clamp(value?.opacity, 0, 100, 100),
     textScale: clamp(value?.textScale, 80, 160, 100),
-    frosted: value?.frosted === true,
-    paper: value?.paper === true
+    frosted: value?.frosted === true
+  };
+}
+
+function preferencesFrom(state) {
+  return {
+    appearance: appearance(state.preferences?.appearance ?? state.defaults),
+    noteFont: typeof state.preferences?.noteFont === 'string' ? state.preferences.noteFont.trim() : '',
+    snap: (state.preferences?.snap ?? state.snap) !== false
   };
 }
 
@@ -85,10 +92,7 @@ class Store {
     this.firstRun = !fs.existsSync(this.file) && !fs.existsSync(this.file + '.bak');
     this.previousSource = typeof saved.previousSource === 'string' ? saved.previousSource : '';
     this.version = saved.version ?? 1;
-    this.preferences = {
-      appearance: appearance(saved.preferences?.appearance ?? saved.defaults),
-      snap: (saved.preferences?.snap ?? saved.snap) !== false
-    };
+    this.preferences = preferencesFrom(saved);
     this.notes = new Map();
     for (const candidate of Array.isArray(saved.notes) ? saved.notes : []) {
       if (!candidate || !canonicalId(candidate.id)) continue;
@@ -171,12 +175,7 @@ class Store {
       this.mark(note);
       count++;
     }
-    if (this.firstRun && !this.previousSource) {
-      this.preferences = {
-        appearance: appearance(old.preferences?.appearance ?? old.defaults),
-        snap: (old.preferences?.snap ?? old.snap) !== false
-      };
-    }
+    if (this.firstRun && !this.previousSource) this.preferences = preferencesFrom(old);
     this.previousSource = path.resolve(directory);
     this.mark();
     return count;

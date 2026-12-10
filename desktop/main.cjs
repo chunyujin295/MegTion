@@ -66,6 +66,11 @@ function refreshPanel() {
     update(panel, { library: library(), preferences: store.preferences, startup: getStartup(), activeHotkey: hotkey });
 }
 
+function updateNoteFont() {
+  const updateFont = { noteFont: store.preferences.noteFont };
+  for (const { window, ready } of notes.values()) if (ready) update(window, updateFont);
+}
+
 function getStartup() {
   return app.isPackaged && app.getLoginItemSettings().openAtLogin;
 }
@@ -96,8 +101,8 @@ function findPlacement() {
 function geometry(note) {
   note.bounds ??= findPlacement();
   if (!note.folded) return fit(note.bounds);
-  return fit({ ...note.bounds, height: 25 + Math.max(44, Math.ceil(22 + 20 * note.appearance.textScale / 100)) },
-    workFor(note.bounds), 184, 52);
+  return fit({ ...note.bounds, height: Math.max(44, Math.ceil(24 + 20 * note.appearance.textScale / 100)) },
+    workFor(note.bounds), 184, 44);
 }
 
 function windowOptions() {
@@ -393,6 +398,7 @@ async function importOld(owner) {
   try {
     const count = loadOld(picked.filePaths[0]);
     save();
+    updateNoteFont();
     refreshPanel();
     refreshTray();
     queueReconcile();
@@ -413,10 +419,10 @@ function allowContext(event) {
 
 ipcMain.handle('magtion:init', event => {
   const context = allowContext(event);
-  if (context.kind === 'note') return { kind: 'note', note: context.note, wallpaper: wallpaperInfo(context) };
+  if (context.kind === 'note') return { kind: 'note', note: context.note, wallpaper: wallpaperInfo(context), noteFont: store.preferences.noteFont };
   if (context.kind === 'appearance') return { kind: 'appearance', note: context.note };
   return { kind: 'panel', view: context.view, library: library(), preferences: store.preferences,
-    startup: getStartup(), startupAvailable: app.isPackaged, dataDir, activeHotkey: hotkey };
+    startup: getStartup(), startupAvailable: app.isPackaged, dataDir, activeHotkey: hotkey, fontFamilies: native.fontFamilies() };
 });
 
 ipcMain.handle('magtion:action', async (event, action, values) => {
@@ -424,7 +430,10 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
   const { kind, window, note } = context;
   if (action === 'ready') {
     context.ready = true;
-    if (kind === 'note') queueReconcile();
+    if (kind === 'note') {
+      update(window, { noteFont: store.preferences.noteFont });
+      queueReconcile();
+    }
     else { window.show(); window.focus(); }
     return;
   }
@@ -463,6 +472,10 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
   if (action === 'preferences') {
     store.preferences.appearance = appearance({ ...store.preferences.appearance, ...values?.appearance });
     if (typeof values?.snap === 'boolean') store.preferences.snap = values.snap;
+    if (typeof values?.noteFont === 'string' && values.noteFont.trim() !== store.preferences.noteFont) {
+      store.preferences.noteFont = values.noteFont.trim();
+      updateNoteFont();
+    }
     save();
   }
   if (action === 'startup' && app.isPackaged) app.setLoginItemSettings({ openAtLogin: values === true });
@@ -501,7 +514,7 @@ function moveDrag() {
   dragState.last = here;
   const bounds = edge === 'move'
     ? fit({ ...starting, x: starting.x + dx, y: starting.y + dy },
-      screen.getDisplayNearestPoint(here).workArea, 184, note.folded ? 52 : 104)
+      screen.getDisplayNearestPoint(here).workArea, 184, note.folded ? 44 : 104)
     : resizeBounds(starting, edge, dx, dy, area);
   window.setBounds(bounds);
 }
@@ -515,7 +528,7 @@ function stopDrag(commit) {
   if (window.isDestroyed() || quitting) return;
   let bounds = window.getBounds();
   if (commit && edge === 'move' && store.preferences.snap) {
-    bounds = fit({ ...bounds, x: Math.round(bounds.x / 8) * 8, y: Math.round(bounds.y / 8) * 8 }, workFor(bounds), 184, note.folded ? 52 : 104);
+    bounds = fit({ ...bounds, x: Math.round(bounds.x / 8) * 8, y: Math.round(bounds.y / 8) * 8 }, workFor(bounds), 184, note.folded ? 44 : 104);
     window.setBounds(bounds);
   }
   note.bounds = note.folded ? { ...bounds, height: note.bounds.height } : bounds;
@@ -553,7 +566,7 @@ async function setup() {
       try { loadOld(candidate); break; } catch (error) { console.error(error.message); }
     }
     if (!store.notes.size)
-      store.create({ title: '随手记', bounds: findPlacement(), body: '## 写点什么\n\n点击正文开始编辑。可以直接输入 **Markdown**，也可以用工具栏插入表格或代码块。' });
+      store.create({ title: '随手记', bounds: findPlacement(), body: '## 写点什么\n\n点击正文就能输入 **Markdown**。右键可以查看源码，右键点击表格可以调整行列数。' });
     await safeFlush();
   }
 

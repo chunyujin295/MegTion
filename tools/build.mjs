@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 const icons = [
   'archive-restore', 'check', 'chevron-down', 'code-xml', 'ellipsis', 'eye-off',
   'file-down', 'file-up', 'grip-vertical', 'heading-2', 'list', 'list-todo',
-  'minus', 'plus', 'search', 'settings', 'square-code', 'table-2', 'trash-2', 'x'
+  'minus', 'plus', 'search', 'settings', 'smile', 'square-code', 'square-dashed', 'table-2', 'trash-2', 'x'
 ];
 mkdirSync('dist/icons', { recursive: true });
 for (const icon of icons) copyFileSync('node_modules/lucide-static/icons/' + icon + '.svg', 'dist/icons/' + icon + '.svg');

@@ -1,15 +1,23 @@
 import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import { TableKit } from '@tiptap/extension-table';
-import { TaskItem, TaskList } from '@tiptap/extension-list';
+import { TaskList } from '@tiptap/extension-list';
 import Image from '@tiptap/extension-image';
 import { Markdown } from '@tiptap/markdown';
+import { MarkdownTableInput, MarkdownTaskItem, pasteMarkdown } from './markdown.js';
+import { editTableCell, removeTable, resizeTable, tableAtContext } from './table-editing.js';
 
 const root = document.getElementById('app');
 const api = window.magtion;
 const palette = [
   ['杏黄', '#FFEDBB'], ['薄荷', '#CFECD9'], ['浅紫', '#E9DDF6'],
   ['珊瑚', '#FADBD6'], ['天空', '#D9E9F8'], ['雾灰', '#E5EBE7']
+];
+const titleEmojis = [
+  ['微笑', '😊'], ['开心', '😀'], ['庆祝', '🎉'], ['爱心', '❤️'], ['点赞', '👍'], ['闪光', '✨'],
+  ['星标', '⭐'], ['图钉', '📌'], ['笔记', '📝'], ['日历', '📅'], ['提醒', '⏰'], ['目标', '🎯'],
+  ['完成', '✅'], ['取消', '❌'], ['注意', '⚠️'], ['疑问', '❓'], ['进行中', '🚧'], ['灵感', '💡'],
+  ['阅读', '📚'], ['工作', '💼'], ['休息', '☕'], ['火焰', '🔥'], ['嫩芽', '🌱'], ['礼物', '🎁']
 ];
 
 function element(tag, className, text) {
@@ -100,14 +108,50 @@ function appearanceControls(initial, changed) {
   }
   custom.addEventListener('input', () => select(custom.value));
   swatches.append(custom);
+  const colors = element('div', 'color-setting');
+  colors.append(element('div', 'field-caption', '颜色'), swatches);
   controls.append(
-    element('div', 'field-caption', '颜色'), swatches,
+    colors,
     range('整体字号', initial.textScale, 80, 160, 5, textScale => changed({ textScale })),
-    range('背景不透明度', initial.opacity, 30, 100, 1, opacity => changed({ opacity })),
-    toggle('磨砂背景', initial.frosted, frosted => changed({ frosted }), '背景不透明度低于 100% 时生效'),
-    toggle('拟物风格', initial.paper, paper => changed({ paper }))
+    range('背景不透明度', initial.opacity, 0, 100, 1, opacity => changed({ opacity })),
+    toggle('磨砂背景', initial.frosted, frosted => changed({ frosted }), '背景不透明度低于 100% 时生效')
   );
   return controls;
+}
+
+function titleEmojiPicker(title) {
+  const picker = element('div', 'emoji-picker');
+  picker.id = 'title-emoji-picker';
+  picker.popover = 'auto';
+  picker.setAttribute('role', 'group');
+  picker.setAttribute('aria-label', '标题表情');
+  const trigger = button('表情', () => {}, { glyph: 'smile', className: 'icon', only: true });
+  trigger.setAttribute('popovertarget', picker.id);
+
+  const options = titleEmojis.map(([label, emoji]) => {
+    const option = button(label, () => {
+      const { selectionStart: start, selectionEnd: end } = title;
+      if (title.readOnly || title.value.length - (end - start) + emoji.length > title.maxLength) return;
+      picker.hidePopover();
+      title.focus();
+      title.setSelectionRange(start, end);
+      if (!document.execCommand('insertText', false, emoji)) {
+        title.setRangeText(emoji, start, end, 'end');
+        title.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }, { only: true });
+    option.textContent = emoji;
+    return option;
+  });
+  picker.append(...options);
+  picker.addEventListener('beforetoggle', event => {
+    if (event.newState !== 'open') return;
+    picker.style.setProperty('--picker-top', `${trigger.getBoundingClientRect().bottom + 5}px`);
+    const remaining = title.maxLength - title.value.length + title.selectionEnd - title.selectionStart;
+    for (const option of options) option.disabled = option.textContent.length > remaining;
+  });
+  window.addEventListener('blur', () => picker.hidePopover());
+  return { trigger, picker };
 }
 
 function noteUi(model) {
@@ -117,14 +161,15 @@ function noteUi(model) {
   let editedSource = false;
   let lastSent = note.body;
   let saveTimer;
-  const frame = element('main', 'note-frame');
   const card = element('article', 'note');
-  const paper = element('div', 'note-surface');
+  const applyFont = font => card.style.setProperty('--note-font', font ? `"${CSS.escape(font)}", var(--ui-font)` : '');
+  applyFont(model.noteFont);
+  const surface = element('div', 'note-surface');
   const wallpaper = element('div', 'blurry-wallpaper');
   const tint = element('div', 'note-tint');
   const grain = element('div', 'note-grain');
-  paper.ariaHidden = 'true';
-  paper.append(wallpaper, tint, grain);
+  surface.ariaHidden = 'true';
+  surface.append(wallpaper, tint, grain);
   const top = element('header', 'note-bar');
   const grip = button('移动便签', () => {}, { glyph: 'grip-vertical', className: 'icon note-grip', only: true });
   const title = element('input', 'note-title');
@@ -138,9 +183,17 @@ function noteUi(model) {
   });
   const fold = button('折叠便签', () => { flush(); action('fold'); }, { glyph: 'minus', className: 'icon', only: true });
   const more = button('便签外观', () => { flush(); action('appearance'); }, { glyph: 'ellipsis', className: 'icon', only: true });
-  top.append(grip, title, fold, more);
+  const { trigger: emojiButton, picker: emojiPicker } = titleEmojiPicker(title);
+  top.append(grip, title, emojiButton, fold, more);
   const body = element('div', 'note-body');
-  const tools = element('div', 'editor-tools');
+  const menu = element('div', 'editor-popup editor-menu');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', '正文编辑');
+  menu.hidden = true;
+  const tablePicker = element('div', 'editor-popup table-picker');
+  tablePicker.setAttribute('role', 'group');
+  tablePicker.setAttribute('aria-label', '表格尺寸与操作');
+  tablePicker.hidden = true;
   const scroller = element('div', 'body-scroll');
   const content = element('div', 'editor-root');
   const source = element('textarea', 'source-editor');
@@ -148,8 +201,8 @@ function noteUi(model) {
   source.spellcheck = false;
   source.hidden = true;
   scroller.append(content, source);
-  body.append(tools, scroller);
-  card.append(paper, top, body);
+  body.append(scroller, menu, tablePicker);
+  card.append(surface, top, body, emojiPicker);
   for (const edge of ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']) {
     const handle = element('div', 'resize-edge');
     handle.dataset.edge = edge;
@@ -157,68 +210,229 @@ function noteUi(model) {
     setDrag(handle, edge);
     card.append(handle);
   }
-  setDrag(grip, 'move');
-  frame.append(card);
-  root.append(frame);
+  setDrag(top, 'move', target => grip.contains(target) || (note.folded && !target.closest('button')));
+  root.append(card);
 
   const extensions = [
     StarterKit.configure({ link: { openOnClick: false }, heading: { levels: [1, 2, 3, 4, 5, 6] } }),
-    Markdown, TableKit.configure({ table: { resizable: false } }), TaskList,
-    TaskItem.configure({ nested: true, HTMLAttributes: { 'data-type': 'taskItem' } }),
+    Markdown.configure({ markedOptions: { gfm: true } }),
+    MarkdownTableInput, TableKit.configure({ table: { resizable: false, allowTableNodeSelection: true } }), TaskList,
+    MarkdownTaskItem.configure({ nested: true, HTMLAttributes: { 'data-type': 'taskItem' } }),
     Image.configure({ allowBase64: true })
   ];
   const editor = new Editor({
     element: content, extensions, content: note.body, contentType: 'markdown',
     editorProps: {
       attributes: { 'aria-label': '便签正文', role: 'textbox', 'aria-multiline': 'true', spellcheck: 'false' },
-      handlePaste: (_, event) => {
-        const text = event.clipboardData?.getData('text/plain') ?? '';
-        if (event.clipboardData?.getData('text/html') || editor.isActive('codeBlock') ||
-            !/^(?: {0,3}(?:#{1,6} |[-*+] \[|> |\x60{3}|~{3}|\|))|\*\*[^*\n]+\*\*/m.test(text)) return false;
-        return editor.commands.insertContent(text, { contentType: 'markdown' });
-      }
+      handlePaste: (_, event) => pasteMarkdown(editor, event)
     },
-    onUpdate: () => scheduleSave(),
-    onSelectionUpdate: () => { tools.classList.toggle('in-table', editor.isActive('table')); }
+    onUpdate: () => scheduleSave()
   });
   title.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !note.folded) editor.commands.focus('end');
   });
 
-  function command(name, glyph, run) {
-    const control = button(name, () => run(editor.chain().focus()), { glyph, className: 'icon edit-action', only: true });
-    control.addEventListener('mousedown', event => event.preventDefault());
-    tools.append(control);
-    return control;
+  function focusBody() {
+    if (sourceMode) source.focus();
+    else editor.view.focus();
   }
-  command('二级标题', 'heading-2', chain => chain.toggleHeading({ level: 2 }).run());
-  const bold = button('粗体', () => editor.chain().focus().toggleBold().run(), { className: 'icon edit-action bold-button', only: true });
-  bold.textContent = 'B';
-  bold.addEventListener('mousedown', event => event.preventDefault());
-  tools.append(bold);
-  command('列表', 'list', chain => chain.toggleBulletList().run());
-  command('任务清单', 'list-todo', chain => chain.toggleTaskList().run());
-  command('代码块', 'square-code', chain => chain.toggleCodeBlock().run());
-  command('插入表格', 'table-2', chain => chain.insertTable({ rows: 3, cols: 2, withHeaderRow: true }).run());
-  const editTable = button('表格操作', event => {
-    event.currentTarget.nextElementSibling.hidden = !event.currentTarget.nextElementSibling.hidden;
-  }, { glyph: 'chevron-down', className: 'icon table-trigger edit-action', only: true });
-  editTable.addEventListener('mousedown', event => event.preventDefault());
-  const tableActions = element('div', 'table-actions');
-  tableActions.hidden = true;
-  for (const [label, callback] of [
-    ['增加一行', () => editor.chain().focus().addRowAfter().run()],
-    ['增加一列', () => editor.chain().focus().addColumnAfter().run()],
-    ['删除表格', () => editor.chain().focus().deleteTable().run()]
-  ]) {
-    const option = button(label, () => { tableActions.hidden = true; callback(); });
-    option.addEventListener('mousedown', event => event.preventDefault());
-    tableActions.append(option);
+
+  function menuItem(label, callback, disabled = false) {
+    const item = button(label, () => { menu.hidden = true; focusBody(); callback(); });
+    item.setAttribute('role', 'menuitem');
+    item.disabled = disabled;
+    menu.append(item);
   }
-  tools.append(editTable, tableActions);
-  const sourceToggle = button('Markdown 源码', toggleSource, { glyph: 'code-xml', className: 'icon source-toggle', only: true });
-  sourceToggle.setAttribute('aria-pressed', 'false');
-  tools.append(sourceToggle);
+
+  function placePopup(popup, { clientX, clientY }) {
+    popup.style.left = `${Math.max(4, Math.min(clientX, window.innerWidth - popup.offsetWidth - 4))}px`;
+    popup.style.top = `${Math.max(4, Math.min(clientY, window.innerHeight - popup.offsetHeight - 4))}px`;
+  }
+
+  function hideContextMenus() {
+    menu.hidden = true;
+    tablePicker.hidden = true;
+  }
+
+  async function paste() {
+    const mode = sourceMode;
+    const text = await action('paste');
+    if (!text || sourceMode !== mode || note.folded) return;
+    if (sourceMode) {
+      source.setRangeText(text, source.selectionStart, source.selectionEnd, 'end');
+      source.dispatchEvent(new Event('input'));
+    } else editor.view.pasteText(text);
+  }
+
+  function openTablePicker(table, anchor) {
+    const tools = element('div', 'table-picker-tools');
+    function tableTool(label, callback, { glyph, caption, disabled = false } = {}) {
+      const control = button(label, () => { hideContextMenus(); focusBody(); callback(); }, { glyph, only: true });
+      if (caption) control.textContent = caption;
+      control.disabled = disabled;
+      tools.append(control);
+    }
+    tableTool('选中整张表格', () => editor.commands.setNodeSelection(table.pos), { glyph: 'square-dashed' });
+    tableTool('在下方插入行', () => editTableCell(editor, table, 'addRowAfter'), { caption: '行+' });
+    tableTool('删除当前行', () => editTableCell(editor, table, 'deleteRow'), { caption: '行−', disabled: table.rows === 1 });
+    tableTool('在右侧插入列', () => editTableCell(editor, table, 'addColumnAfter'), { caption: '列+' });
+    tableTool('删除当前列', () => editTableCell(editor, table, 'deleteColumn'), { caption: '列−', disabled: table.columns === 1 });
+    tableTool('删除整张表格', () => removeTable(editor, table), { glyph: 'trash-2' });
+
+    const grid = element('div', 'table-size-grid');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', '表格尺寸网格');
+    grid.hidden = true;
+    const form = element('form', 'table-size-fields');
+    function sizeField(label, value) {
+      const input = element('input');
+      input.type = 'number';
+      input.min = '1';
+      input.step = '1';
+      input.required = true;
+      input.value = String(value);
+      input.setAttribute('aria-label', label);
+      input.title = label;
+      return input;
+    }
+    const columns = sizeField('列数', table.columns);
+    const rows = sizeField('行数（含表头）', table.rows);
+    const apply = element('button', 'apply-table-size');
+    apply.append(icon('check'));
+    apply.type = 'submit';
+    apply.setAttribute('aria-label', '应用表格尺寸');
+    apply.title = '应用表格尺寸';
+    form.append(columns, element('span', 'size-times', '×'), rows, apply);
+
+    function applySize(width, height) {
+      if (height * width > Math.max(4096, table.rows * table.columns)) {
+        columns.setCustomValidity('表格过大，请减少行数或列数。');
+        columns.reportValidity();
+        return;
+      }
+      if (resizeTable(editor, table, height, width)) {
+        hideContextMenus();
+        focusBody();
+      }
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      applySize(columns.valueAsNumber, rows.valueAsNumber);
+    });
+    tablePicker.replaceChildren(tools, grid, form);
+    tablePicker.hidden = false;
+    // Leave room for the controls and reduce the visible grid on short notes.
+    const gap = Number.parseFloat(getComputedStyle(tablePicker).rowGap);
+    const room = Math.max(1, Math.floor(window.innerHeight - tablePicker.offsetHeight - gap - 10));
+    const availableWidth = Math.max(1, window.innerWidth - 28);
+    const gridColumns = Math.max(1, Math.min(6, Math.floor(availableWidth / 12)));
+    const cellSize = Math.min(20, Math.floor(availableWidth / gridColumns), Math.max(12, Math.floor((room - 9) / 10)), room);
+    const gridRows = Math.min(10, Math.floor((room + 1) / (cellSize + 1)));
+    grid.style.setProperty('--cell-size', `${cellSize}px`);
+    grid.style.setProperty('--grid-columns', String(gridColumns));
+    const cells = [];
+
+    function markSize(width, height) {
+      for (const cell of cells) cell.button.classList.toggle('in-size', cell.column <= width && cell.row <= height);
+    }
+
+    for (let row = 1; row <= gridRows; row++) {
+      for (let column = 1; column <= gridColumns; column++) {
+        const label = `${column} 列 × ${row} 行`;
+        const choice = button(label, () => applySize(column, row), { only: true });
+        choice.tabIndex = -1;
+        const preview = () => {
+          columns.setCustomValidity('');
+          columns.value = String(column);
+          rows.value = String(row);
+          markSize(column, row);
+        };
+        choice.addEventListener('pointerenter', preview);
+        choice.addEventListener('focus', () => {
+          for (const cell of cells) cell.button.tabIndex = -1;
+          choice.tabIndex = 0;
+          preview();
+        });
+        cells.push({ row, column, button: choice });
+        grid.append(choice);
+      }
+    }
+
+    cells[(Math.min(table.rows, gridRows) - 1) * gridColumns + Math.min(table.columns, gridColumns) - 1].button.tabIndex = 0;
+    markSize(table.columns, table.rows);
+    form.addEventListener('input', () => {
+      columns.setCustomValidity('');
+      markSize(columns.valueAsNumber, rows.valueAsNumber);
+    });
+    grid.addEventListener('keydown', event => {
+      const direction = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
+      if (!direction) return;
+      const cell = cells.find(cell => cell.button === event.target);
+      if (!cell) return;
+      event.preventDefault();
+      const row = Math.max(1, Math.min(gridRows, cell.row + direction[0]));
+      const column = Math.max(1, Math.min(gridColumns, cell.column + direction[1]));
+      cells[(row - 1) * gridColumns + column - 1].button.focus();
+    });
+    grid.hidden = false;
+    placePopup(tablePicker, anchor);
+    columns.focus();
+  }
+
+  body.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    if (menu.contains(event.target) || tablePicker.contains(event.target)) return;
+    hideContextMenus();
+    const table = sourceMode ? null : tableAtContext(editor, event);
+    if (!sourceMode && event.button === 2) {
+      const hit = editor.view.posAtCoords({ left: event.clientX, top: event.clientY });
+      const { from, to } = editor.state.selection;
+      if (hit && (hit.pos < from || hit.pos > to)) editor.commands.setTextSelection(hit.pos);
+    }
+
+    if (table) {
+      openTablePicker(table, event);
+      return;
+    }
+    menu.replaceChildren();
+    const empty = sourceMode ? source.selectionStart === source.selectionEnd : editor.state.selection.empty;
+    menuItem('剪切', () => document.execCommand('cut'), empty);
+    menuItem('复制', () => document.execCommand('copy'), empty);
+    menuItem('粘贴', paste);
+    menuItem(sourceMode ? '返回正文编辑' : 'Markdown 源码', toggleSource);
+
+    menu.hidden = false;
+    placePopup(menu, event);
+    menu.querySelector('button:enabled')?.focus();
+  });
+
+  menu.addEventListener('keydown', event => {
+    if (event.key === 'Escape' || event.key === 'Tab') {
+      menu.hidden = true;
+      focusBody();
+      if (event.key === 'Escape') event.preventDefault();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(menu.querySelectorAll('button:enabled'));
+    const current = items.indexOf(document.activeElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  });
+  tablePicker.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    hideContextMenus();
+    focusBody();
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!menu.contains(event.target) && !tablePicker.contains(event.target)) hideContextMenus();
+  });
+  window.addEventListener('blur', hideContextMenus);
+  window.addEventListener('resize', hideContextMenus);
 
   content.addEventListener('click', event => {
     const link = event.target.closest('a[href]');
@@ -249,8 +463,6 @@ function noteUi(model) {
   function toggleSource() {
     flush();
     sourceMode = !sourceMode;
-    sourceToggle.setAttribute('aria-pressed', String(sourceMode));
-    body.classList.toggle('source-mode', sourceMode);
     source.hidden = !sourceMode;
     content.hidden = sourceMode;
     if (sourceMode) {
@@ -260,6 +472,7 @@ function noteUi(model) {
     } else {
       if (editedSource) editor.commands.setContent(lastSent, { contentType: 'markdown', emitUpdate: false });
       editor.commands.focus('end');
+      editor.view.focus();
     }
   }
 
@@ -268,13 +481,21 @@ function noteUi(model) {
     const channels = current.color.match(/[\da-f]{2}/gi).map(channel => parseInt(channel, 16));
     const alpha = current.opacity / 100;
     const brightness = (channels[0] * .21 + channels[1] * .72 + channels[2] * .07) * alpha + (1 - alpha) * 42;
-    card.style.setProperty('--note-tint', 'rgb(' + channels.join(' ') + ' / ' + alpha + ')');
+    card.style.setProperty('--note-tint', current.color);
+    card.style.setProperty('--note-opacity', String(alpha));
     card.style.setProperty('--note-ink', brightness < 116 ? '#fffdf4' : '#243029');
     card.style.setProperty('--text-scale', String(current.textScale / 100));
-    card.classList.toggle('paper', current.paper);
+    card.classList.toggle('low-opacity', current.opacity < 30);
     card.classList.toggle('frosted', current.frosted && current.opacity < 100);
     card.classList.toggle('folded', note.folded);
+    title.readOnly = note.folded;
+    title.tabIndex = note.folded ? -1 : 0;
+    emojiButton.hidden = note.folded;
     body.hidden = note.folded;
+    if (note.folded) {
+      hideContextMenus();
+      emojiPicker.hidePopover();
+    }
     const label = note.folded ? '展开便签' : '折叠便签';
     if (fold.title !== label) fold.replaceChildren(icon(note.folded ? 'chevron-down' : 'minus'));
     fold.setAttribute('aria-label', label);
@@ -283,7 +504,7 @@ function noteUi(model) {
     if (visual && current.frosted && current.opacity < 100) {
       wallpaper.style.backgroundImage = 'url("' + visual.url + '")';
       wallpaper.style.backgroundSize = visual.width + 'px ' + visual.height + 'px';
-      wallpaper.style.backgroundPosition = visual.x - 7 + 'px ' + (visual.y - 13) + 'px';
+      wallpaper.style.backgroundPosition = `${visual.x}px ${visual.y}px`;
     } else wallpaper.style.backgroundImage = '';
   }
 
@@ -291,16 +512,17 @@ function noteUi(model) {
     if (update.note) note = { ...note, folded: update.note.folded };
     if (update.appearance) note.appearance = update.appearance;
     if ('wallpaper' in update) visual = update.wallpaper;
-    if (update.focusTitle) { title.focus(); title.select(); }
+    if ('noteFont' in update) applyFont(update.noteFont);
     style();
+    if (update.focusTitle && !note.folded) { title.focus(); title.select(); }
   });
   style();
 }
 
-function setDrag(handle, edge) {
+function setDrag(handle, edge, canStart = () => true) {
   let pointer;
   handle.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || pointer !== undefined) return;
+    if (event.button !== 0 || pointer !== undefined || !canStart(event.target)) return;
     pointer = event.pointerId;
     handle.setPointerCapture(pointer);
     api.drag('start', { edge });
@@ -333,10 +555,40 @@ function inspectorUi(model) {
 
 function windowHeader(label, small = false) {
   const titlebar = element('header', 'window-header' + (small ? ' small-header' : ''));
-  if (!small) titlebar.append(element('span', 'mark'));
+  const mark = element('img', 'mark');
+  mark.src = 'MagTion.ico';
+  mark.alt = '';
+  titlebar.append(mark);
   titlebar.append(element('strong', '', label));
   titlebar.append(button('关闭', () => action('close'), { glyph: 'x', className: 'icon window-close', only: true }));
   return titlebar;
+}
+
+function searchExcerpt(text, match) {
+  const matchEnd = match.index + match[0].length;
+  const lineStart = text.lastIndexOf('\n', match.index - 1) + 1;
+  const nextLine = text.indexOf('\n', matchEnd);
+  let start = Math.max(lineStart, match.index - 12);
+  let end = Math.min(nextLine === -1 ? text.length : nextLine, matchEnd + 90);
+  if (/[\uDC00-\uDFFF]/.test(text[start])) start++;
+  if (/[\uDC00-\uDFFF]/.test(text[end])) end--;
+  return { start, end };
+}
+
+function highlightMatches(target, text, pattern, hit) {
+  const excerpt = hit ? searchExcerpt(text, hit) : { start: 0, end: text.length };
+  const preview = text.slice(excerpt.start, excerpt.end);
+  if (excerpt.start) target.append('…');
+  let end = 0;
+  if (hit) {
+    for (const match of preview.matchAll(pattern)) {
+      target.append(preview.slice(end, match.index), element('mark', '', match[0]));
+      end = match.index + match[0].length;
+    }
+  }
+  target.append(preview.slice(end));
+  if (excerpt.end < text.length) target.append('…');
+  return target;
 }
 
 function panelUi(initial) {
@@ -374,40 +626,51 @@ function panelUi(initial) {
     filter.value = term;
     filter.placeholder = '搜索标题或正文';
     filter.setAttribute('aria-label', '搜索标题或正文');
+    filter.setAttribute('aria-controls', 'library-results');
     search.append(filter);
     header.append(search, button('导入', () => action('import'), { glyph: 'file-up' }),
       button('新建', () => action('new'), { glyph: 'plus', className: 'primary' }));
     const list = element('ul', 'note-list');
+    list.id = 'library-results';
     const footer = element('div', 'library-actions');
-    const allowed = () => model.library.filter(note => note.archived === inTrash &&
-      (note.title + '\n' + note.preview).toLocaleLowerCase().includes(term.toLocaleLowerCase()));
+    const selectionStatus = element('div', 'search-selection-status');
+    selectionStatus.setAttribute('role', 'status');
+    const rows = [];
+    const openNote = id => { if (!inTrash && id) action('locate', { id }); };
     function refreshList() {
-      const matches = allowed();
-      if (!matches.some(note => note.id === selected)) selected = matches[0]?.id;
+      const pattern = term ? new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu') : null;
+      rows.length = 0;
       list.replaceChildren();
-      for (const note of matches) {
+      for (const note of model.library) {
+        if (note.archived !== inTrash) continue;
+        const titleMatch = pattern && note.title.matchAll(pattern).next().value;
+        const bodyMatch = pattern && note.preview.matchAll(pattern).next().value;
+        if (pattern && !titleMatch && !bodyMatch) continue;
         const row = element('li');
         const item = button(note.title, () => { selected = note.id; markRows(); }, { only: true, className: 'library-row' });
         item.dataset.id = note.id;
         const chip = element('span', 'list-color');
         chip.style.backgroundColor = note.color;
         const copy = element('span', 'list-copy');
-        const snippet = note.preview.split(/\r?\n/).find(line => line.trim())?.trim()
-          .replace(/^[#>\s]+|^[-*+] \[[ xX]\]\s+|\*\*/g, '') ?? '';
-        copy.append(element('strong', '', note.title),
-          element('span', 'list-preview', snippet.slice(0, 150) || '空白便签'));
+        const snippet = bodyMatch ? note.preview : note.preview.split(/\r?\n/)
+          .find(line => line.trim())?.trim().replace(/^[#>\s]+|^[-*+] \[[ xX]\]\s+|\*\*/g, '').slice(0, 150);
+        copy.append(highlightMatches(element('strong'), note.title, pattern, titleMatch),
+          highlightMatches(element('span', 'list-preview'), snippet || '空白便签', pattern, bodyMatch));
         const state = inTrash ? '' : note.hidden ? '已隐藏' : note.folded ? '已折叠' : '桌面便签';
         item.append(chip, copy, element('span', 'list-state', state));
-        item.addEventListener('dblclick', () => { if (!inTrash) action('locate', { id: note.id }); });
+        item.addEventListener('dblclick', () => openNote(note.id));
         row.append(item);
         list.append(row);
+        rows.push(item);
       }
-      if (!matches.length) list.append(element('li', 'empty', term ? '没有匹配的便签' : inTrash ? '回收站为空' : '还没有便签'));
+      if (!rows.some(row => row.dataset.id === selected)) selected = rows[0]?.dataset.id;
+      if (!rows.length) list.append(element('li', 'empty', term ? '没有匹配的便签' : inTrash ? '回收站为空' : '还没有便签'));
       markRows();
     }
     function markRows() {
-      for (const row of list.querySelectorAll('.library-row'))
-        row.setAttribute('aria-pressed', String(row.dataset.id === selected));
+      for (const row of rows) row.setAttribute('aria-pressed', String(row.dataset.id === selected));
+      const selectionLabel = rows.find(row => row.dataset.id === selected)?.getAttribute('aria-label') ?? '';
+      if (selectionStatus.textContent !== selectionLabel) selectionStatus.textContent = selectionLabel;
       const invoke = name => () => { if (selected) action(name, { id: selected }); };
       footer.replaceChildren(
         inTrash ? button('恢复便签', invoke('restore'), { glyph: 'archive-restore', className: 'primary' })
@@ -418,25 +681,74 @@ function panelUi(initial) {
       for (const item of footer.children) item.disabled = !selected;
     }
     filter.addEventListener('input', () => { term = filter.value; refreshList(); });
-    workspace.append(tabs, header, list, footer);
+    filter.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === 'Enter' && !inTrash && selected) {
+        event.preventDefault();
+        openNote(selected);
+      }
+      if (!rows.length || !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+      event.preventDefault();
+      const current = rows.findIndex(row => row.dataset.id === selected);
+      const next = Math.max(0, Math.min(rows.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)));
+      selected = rows[next].dataset.id;
+      markRows();
+      rows[next].scrollIntoView({ block: 'nearest' });
+    });
+    list.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || inTrash) return;
+      const row = event.target.closest('.library-row');
+      if (!row) return;
+      event.preventDefault();
+      openNote(row.dataset.id);
+    });
+    workspace.append(tabs, header, list, footer, selectionStatus);
     refreshList();
     return workspace;
   }
 
   function renderSettings() {
     const box = element('div', 'settings-view');
-    box.append(element('h2', '', '通用'));
-    if (model.startupAvailable) box.append(toggle('随 Windows 启动', model.startup, checked => action('startup', checked)));
-    box.append(toggle('拖动时吸附到网格', model.preferences.snap, checked => {
+    const general = element('section', 'settings-section');
+    general.append(element('h2', '', '通用'));
+    if (model.startupAvailable) general.append(toggle('随 Windows 启动', model.startup, checked => action('startup', checked)));
+    general.append(toggle('拖动时吸附到网格', model.preferences.snap, checked => {
       model.preferences.snap = checked; action('preferences', { snap: checked });
     }));
-    if (model.activeHotkey) box.append(element('p', 'supporting', '快捷新建  Ctrl + Alt + N'));
-    box.append(element('h2', '', '新便签默认外观'));
-    box.append(appearanceControls(model.preferences.appearance, patch => {
+    const fontLabel = element('label', 'font-setting');
+    const font = element('select');
+    const selectedFont = model.preferences.noteFont ?? '';
+    const families = (model.fontFamilies ?? []).toSorted((a, b) => a.localeCompare(b));
+    const systemFont = element('option', '', '跟随系统');
+    systemFont.value = '';
+    font.append(systemFont);
+    if (selectedFont && !families.includes(selectedFont)) families.unshift(selectedFont);
+    for (const family of families) {
+      const option = element('option', '', family);
+      option.value = family;
+      font.append(option);
+    }
+    font.value = selectedFont;
+    font.addEventListener('change', () => {
+      model.preferences.noteFont = font.value;
+      action('preferences', { noteFont: font.value });
+    });
+    fontLabel.append(element('span', '', '便签字体'), font);
+    general.append(fontLabel);
+    if (model.activeHotkey) {
+      const shortcut = element('div', 'shortcut-setting');
+      shortcut.append(element('span', '', '快捷新建'), element('kbd', '', 'Ctrl + Alt + N'));
+      general.append(shortcut);
+    }
+
+    const defaults = element('section', 'settings-section');
+    defaults.append(element('h2', '', '新便签默认外观'), appearanceControls(model.preferences.appearance, patch => {
       Object.assign(model.preferences.appearance, patch);
       action('preferences', { appearance: patch });
     }));
-    box.append(element('h2', '', '本地数据'), element('p', 'data-path', model.dataDir));
+
+    const data = element('section', 'settings-section');
+    const dataLayout = element('div', 'settings-data');
     const actions = element('div', 'data-actions');
     actions.append(
       button('打开数据目录', () => action('open-data')),
@@ -445,7 +757,9 @@ function panelUi(initial) {
         if (result?.message) status.textContent = result.message;
       })
     );
-    box.append(actions);
+    dataLayout.append(element('p', 'data-path', model.dataDir), actions);
+    data.append(element('h2', '', '本地数据'), dataLayout);
+    box.append(general, defaults, data);
     return box;
   }
 

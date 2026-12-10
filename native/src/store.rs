@@ -38,12 +38,11 @@ pub(crate) struct Appearance {
     pub opacity: i32,
     pub text_scale: i32,
     pub frosted: bool,
-    pub paper: bool,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { color: "#FFEDBB".into(), opacity: 100, text_scale: 100, frosted: false, paper: false }
+        Self { color: "#FFEDBB".into(), opacity: 100, text_scale: 100, frosted: false }
     }
 }
 
@@ -54,10 +53,9 @@ impl Appearance {
                 self.color = color.to_ascii_uppercase();
             }
         }
-        if let Some(opacity) = patch.get("opacity").and_then(Value::as_i64) { self.opacity = opacity.clamp(30, 100) as i32; }
+        if let Some(opacity) = patch.get("opacity").and_then(Value::as_i64) { self.opacity = opacity.clamp(0, 100) as i32; }
         if let Some(scale) = patch.get("textScale").and_then(Value::as_i64) { self.text_scale = scale.clamp(80, 160) as i32; }
         if let Some(frost) = patch.get("frosted").and_then(Value::as_bool) { self.frosted = frost; }
-        if let Some(paper) = patch.get("paper").and_then(Value::as_bool) { self.paper = paper; }
     }
 
     pub fn glass(&self) -> bool {
@@ -90,14 +88,16 @@ impl Note {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Preferences {
     pub appearance: Appearance,
+    pub note_font: String,
     pub snap: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { appearance: Appearance::default(), snap: true }
+        Self { appearance: Appearance::default(), note_font: String::new(), snap: true }
     }
 }
 
@@ -238,6 +238,7 @@ fn read_state(directory: &Path) -> Option<Value> {
 fn preferences(source: &Value) -> Preferences {
     let mut preferences = Preferences::default();
     preferences.appearance.apply(source["preferences"].get("appearance").unwrap_or(&source["defaults"]));
+    preferences.note_font = source["preferences"]["noteFont"].as_str().unwrap_or_default().trim().to_owned();
     preferences.snap = source["preferences"].get("snap").or_else(|| source.get("snap"))
         .and_then(Value::as_bool).unwrap_or(true);
     preferences

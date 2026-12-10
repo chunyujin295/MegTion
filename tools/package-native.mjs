@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { rcedit } from 'rcedit';
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('打包入口适用于 Windows x64。');
 const version = readFileSync('native/Cargo.toml', 'utf8').match(/^version\s*=\s*"([^"]+)"/m)[1];
@@ -22,10 +21,6 @@ run(cargo, ['build', '--manifest-path', 'native/Cargo.toml', '--release', '--loc
 mkdirSync(portable, { recursive: true });
 const exe = join(portable, 'MagTion.exe');
 copyFileSync('native/target/release/magtion.exe', exe);
-await rcedit(exe, {
-  icon: resolve('dist/MagTion.ico'), 'file-version': version, 'product-version': version,
-  'version-string': { 'ProductName': 'MagTion', 'FileDescription': 'MagTion 桌面便签', 'OriginalFilename': 'MagTion.exe' }
-});
 copyFileSync('README.md', join(portable, 'README.md'));
 const quote = input => "'" + input.replaceAll("'", "''") + "'";
 run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',

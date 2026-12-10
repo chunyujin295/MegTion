@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./doc/img/logo.png" alt="LOGO" width="200">
+</p>
+
 # MagTion
 
 MagTion 是 Windows 11 桌面便签。便签留在桌面层，普通窗口只遮住与便签重叠的部分。露出来的部分可以直接点击、移动、拉伸或编辑。
@@ -6,10 +10,12 @@ MagTion 是 Windows 11 桌面便签。便签留在桌面层，普通窗口只遮
 
 退出正在运行的旧版，解压 Windows x64 便携包，运行 **MagTion.exe**。右键系统托盘图标可以新建、导入 Markdown、打开「所有便签」或进入设置。界面使用系统的 Microsoft Edge WebView2 Runtime。
 
-- 点击正文直接写，编辑时的工具栏可以插入待办、代码块和表格。工具栏右侧的源码按钮用于切换 Markdown 原文。
-- 拖标题左边的手柄移动，拖四边或四角调整尺寸，点击标题栏的折叠按钮收起正文。
-- 在便签的 **⋯** 菜单调节颜色、背景不透明度、字号、磨砂和拟物风格。半透明便签的磨砂由 Windows 合成器实时绘制，效果会随便签下方的桌面内容更新。设置里的默认外观用于新便签。
-- 「所有便签」支持全文搜索、批量导入 Markdown 和导出原文。「回收站」可以恢复和导出已移入的便签。
+- 点击正文直接输入 Markdown，右键可切换到 Markdown 源码。行首输入 `- [ ] ` 或 `- [x] ` 会生成待办。输入 `| | |` 后回车可以新建两列表格，也可以输入带表头和分隔行的 Markdown 表格。
+- 右键点击表格会打开尺寸网格。可以直接点选行列数或输入数值，也可选中、删除整张表格，或增删当前行列。表格内按 **Ctrl + Enter** 可在下方插入一行。
+- 拖标题左边的手柄移动，拖四边或四角调整尺寸。展开时可点标题栏的「表情」插入表情，点击折叠按钮收起正文。
+- 在便签的 **⋯** 菜单调节颜色、背景不透明度、字号和磨砂。半透明便签的磨砂由 Windows 合成器实时绘制，效果会随便签下方的桌面内容更新。设置里的默认外观用于新便签。
+- 在「设置 → 通用 → 便签字体」中可以选择已安装的字体。标题和正文会立即使用所选字体。
+- 「所有便签」支持全文搜索、批量导入 Markdown 和导出原文。搜索结果会高亮命中片段，可用方向键选择、按回车在桌面打开。「回收站」可以恢复和导出已移入的便签。
 
 ## 数据和升级
 
@@ -17,7 +23,7 @@ MagTion 是 Windows 11 桌面便签。便签留在桌面层，普通窗口只遮
 
 ## 开发
 
-当前应用入口为 **native/src/main.rs**。Rust 处理托盘、桌面层级、窗口尺寸和存储，WebView2 渲染与原型一致的便签布局，Markdown 继续使用 Tiptap / ProseMirror。磨砂使用 Windows Composition 的 HostBackdropBrush。原型的纸张颜色、直角、字号比例和胶条式拟物效果都落在 **desktop/ui/styles.css**。
+当前应用入口为 **native/src/main.rs**。Rust 处理托盘、桌面层级、窗口尺寸和存储，WebView2 渲染便签布局，Markdown 继续使用 Tiptap / ProseMirror。磨砂使用 Windows Composition 的 HostBackdropBrush。便签样式位于 **desktop/ui/styles.css**。
 
 ~~~powershell
 npm ci --ignore-scripts

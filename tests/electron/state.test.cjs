@@ -23,19 +23,22 @@ test('copies the v0.1 library, preserving exact Markdown, styles, bounds and rec
   fs.writeFileSync(path.join(from, 'state.json'), JSON.stringify({
     defaults: { color: '#badbee', paper: true, textScale: 130 }, snap: false,
     notes: [{ id, title: '示例', archived: true, folded: true, bounds: { left: 50, top: 100, right: 450, bottom: 500 },
-      appearance: { color: '#CFECDA', opacity: 68, frosted: true, textScale: 125 } }]
+      appearance: { color: '#CFECDA', opacity: 68, frosted: true, textScale: 125, paper: true } }]
   }));
   const destination = path.join(temporary, 'v2');
   const v2 = new Store(destination);
   assert.equal(v2.importLibrary(from, bounds => ({ ...bounds, x: bounds.x + 20 })), 1);
   assert.equal(v2.importLibrary(from), 0);
   assert.equal(v2.preferences.appearance.textScale, 130);
+  assert.equal(Object.hasOwn(v2.preferences.appearance, 'paper'), false);
+  assert.equal(v2.preferences.noteFont, '');
   const imported = v2.notes.get(id);
   assert.equal(imported.body, raw);
   assert.deepEqual(imported.bounds, { x: 70, y: 100, width: 400, height: 400 });
   assert.equal(imported.archived, true);
   assert.equal(imported.appearance.opacity, 68);
   assert.equal(imported.appearance.frosted, true);
+  assert.equal(Object.hasOwn(imported.appearance, 'paper'), false);
   await v2.flush();
   assert.equal(new Store(destination).notes.get(id).body, raw);
   assert.equal(fs.readFileSync(mdFile, 'utf8'), raw);
@@ -45,10 +48,12 @@ test('copies the v0.1 library, preserving exact Markdown, styles, bounds and rec
   const writing = v2.flush();
   imported.body = raw + '\n第二版';
   imported.archived = false;
+  v2.preferences.noteFont = 'Microsoft YaHei UI';
   v2.mark(imported);
   await Promise.all([writing, v2.flush()]);
   const stateAfter = new Store(destination);
   assert.equal(stateAfter.notes.get(id).body, imported.body);
   assert.equal(stateAfter.notes.get(id).archived, false);
+  assert.equal(stateAfter.preferences.noteFont, 'Microsoft YaHei UI');
   assert.equal(fs.readFileSync(mdFile, 'utf8'), raw);
 });

@@ -134,7 +134,6 @@ internal sealed class AppearancePanel : StackPanel
         var frosted = Ui.Check("磨砂背景", style.Frosted, value => { style.Frosted = value; changed(); });
         frosted.ToolTip = "背景不透明度低于 100% 时生效";
         Children.Add(frosted);
-        Children.Add(Ui.Check("拟物风格", style.Paper, value => { style.Paper = value; changed(); }));
     }
 
     private void AddRange(string label, int value, int min, int max, int step, Action<int> change)

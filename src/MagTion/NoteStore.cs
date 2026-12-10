@@ -15,7 +15,6 @@ internal sealed class NoteAppearance
     public int Opacity { get; set; } = 100;
     public int TextScale { get; set; } = 100;
     public bool Frosted { get; set; }
-    public bool Paper { get; set; }
 
     public NoteAppearance Copy() => (NoteAppearance)MemberwiseClone();
 
