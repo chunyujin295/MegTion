@@ -257,9 +257,13 @@ def main():
                         lambda: named_window("MagTionDesktopCard", "Smoke backdrop", process.pid))
         lower = rect(underlay)
         assert hit(650, 460) == underlay, "Opaque test source is not present outside the frosted note"
-        # The right edge of the lower note is exposed and should be blue up to its border.
+        # The exposed edge should retain the note color under its faint shadow.
         edge = ImageGrab.grab(bbox=(lower[2] - 4, lower[3] - 20, lower[2] - 3, lower[3] - 19), all_screens=True)
-        assert edge.getpixel((0, 0))[:3] == (25, 56, 247), "Opaque card has a transparent margin"
+        tint = (25, 56, 247)
+        edge_color = edge.getpixel((0, 0))[:3]
+        edge_difference = max(abs(actual - expected) for actual, expected in zip(edge_color, tint))
+        assert edge_difference <= 32, "Opaque card has a transparent margin"
+        assert edge_color[2] < tint[2], "Right-edge shadow is missing"
         mid = left + 220
         sample_y = bottom - 50
         initial = ImageGrab.grab(bbox=(mid - 35, sample_y - 2, mid + 36, sample_y + 3), all_screens=True)
