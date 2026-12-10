@@ -387,6 +387,7 @@ impl App {
                     self.refresh_panel();
                 },
                 "fold" => self.toggle_fold(id)?,
+                "trash" => self.hide_note(id, true),
                 "appearance" => self.open_inspector(target, id)?,
                 "new" => self.new_note(target, Some(id))?,
                 "paste" => return Ok(json!(platform::clipboard_text(platform::hwnd(&self.views[&key].window)))),
@@ -407,7 +408,7 @@ impl App {
                     self.refresh_panel();
                 }
                 "hide" => self.hide_note(id, false),
-                "trash" => self.hide_note(id, true),
+                "trash" => self.trash_note(id),
                 "export" => self.export_markdown(id)?,
                 "new" => self.new_note(target, Some(id))?,
                 _ => {}
@@ -419,7 +420,7 @@ impl App {
                     "import" => { self.import_markdown(target)?; }
                     "export" => if let Some(id) = selected { self.export_markdown(id)?; },
                     "locate" => if let Some(id) = selected { self.locate(target, id)?; },
-                    "trash" => if let Some(id) = selected { self.hide_note(id, true); },
+                    "trash" => if let Some(id) = selected { self.trash_note(id); },
                     "restore" => if let Some(note) = selected.and_then(|id| self.store.get_mut(id)) {
                         note.archived = false;
                         self.open_notes(target)?;
@@ -479,10 +480,15 @@ impl App {
         Ok(())
     }
 
+    fn trash_note(&mut self, id: Uuid) {
+        let view = self.note_window(id).and_then(|key| self.views.get(&key)).filter(|view| view.ready);
+        if let Some(view) = view { view.update(json!({ "trashRequested": true })); }
+        else { self.hide_note(id, true); }
+    }
+
     fn hide_note(&mut self, id: Uuid, archived: bool) {
-        if let Some(note) = self.store.get_mut(id) {
-            if archived { note.archived = true; } else { note.hidden = true; }
-        }
+        if archived { self.store.trash(id); }
+        else if let Some(note) = self.store.get_mut(id) { note.hidden = true; }
         self.close_inspector();
         if let Some(window) = self.note_window(id) { self.views.remove(&window); }
         self.order.retain(|&item| item != id);

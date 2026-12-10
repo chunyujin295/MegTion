@@ -86,6 +86,7 @@ class Store {
     this.notesDirectory = path.join(directory, 'notes');
     this.file = path.join(directory, 'state.json');
     this.changedBodies = new Set();
+    this.removed = new Set();
     this.dirty = false;
     fs.mkdirSync(this.notesDirectory, { recursive: true });
     const saved = readJson(this.file) ?? readJson(this.file + '.bak') ?? {};
@@ -123,6 +124,16 @@ class Store {
     if (bodyNote) this.changedBodies.add(bodyNote.id);
   }
 
+  trash(note) {
+    if (note.title.trim() || note.body.trim()) note.archived = true;
+    else {
+      this.notes.delete(note.id);
+      this.changedBodies.delete(note.id);
+      this.removed.add(note.id);
+    }
+    this.mark();
+  }
+
   async flush() {
     if (this.writing) {
       await this.writing;
@@ -130,30 +141,41 @@ class Store {
     }
     if (!this.dirty) return;
     const bodies = [...this.changedBodies].map(id => [id, this.notes.get(id).body]);
+    const removed = new Set(this.removed);
     const metadata = JSON.stringify({
       version: 2, preferences: this.preferences, previousSource: this.previousSource,
       notes: [...this.notes.values()].map(({ body, ...note }) => note)
     }, null, 2);
     this.dirty = false;
     this.changedBodies.clear();
-    this.writing = this.write(bodies, metadata);
+    this.removed.clear();
+    this.writing = this.write(bodies, metadata, removed);
     try { await this.writing; }
     catch (error) {
       this.dirty = true;
-      for (const [id] of bodies) this.changedBodies.add(id);
+      for (const [id] of bodies) if (this.notes.has(id)) this.changedBodies.add(id);
+      for (const id of removed) this.removed.add(id);
       throw error;
     } finally { this.writing = undefined; }
   }
 
-  async write(bodies, metadata) {
+  async write(bodies, metadata, removed) {
+    for (const id of removed) {
+      const target = this.bodyPath(id);
+      await fs.promises.rm(target + '.bak', { force: true });
+      await fs.promises.rm(target, { force: true });
+    }
     for (const [id, body] of bodies) {
       const target = this.bodyPath(id);
       const previous = readText(target);
       if (previous !== null) await atomic(target + '.bak', previous);
       await atomic(target, body);
     }
-    const previous = readText(this.file);
-    if (previous !== null && readJson(this.file) !== null) await atomic(this.file + '.bak', previous);
+    const previous = readJson(this.file) ?? readJson(this.file + '.bak');
+    if (previous !== null) {
+      if (Array.isArray(previous.notes)) previous.notes = previous.notes.filter(note => !removed.has(canonicalId(note?.id)));
+      await atomic(this.file + '.bak', JSON.stringify(previous, null, 2));
+    }
     await atomic(this.file, metadata);
   }
 

@@ -101,7 +101,11 @@ impl Default for Preferences {
     }
 }
 
-type Batch = (Vec<u8>, Vec<(Uuid, String)>);
+struct Batch {
+    metadata: Vec<u8>,
+    bodies: Vec<(Uuid, String)>,
+    removed: HashSet<Uuid>,
+}
 
 pub(crate) struct Store {
     pub directory: PathBuf,
@@ -111,6 +115,7 @@ pub(crate) struct Store {
     pub previous_source: String,
     pub dirty: bool,
     bodies: HashSet<Uuid>,
+    removed: HashSet<Uuid>,
     writer: Option<Sender<Batch>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -121,21 +126,23 @@ impl Store {
         let (sender, receiver) = mpsc::channel::<Batch>();
         let target = directory.clone();
         let worker = std::thread::Builder::new().name("note-storage".into()).spawn(move || {
+            let mut removed = HashSet::new();
             for batch in receiver {
-                if let Err(error) = write_batch(&target, &batch) {
+                removed.extend(batch.removed.iter().copied());
+                if let Err(error) = write_batch(&target, &batch, &removed) {
                     let _ = fs::write(target.join("save-error.log"), format!("{error:#}"));
                     // Retry the same version before the next batch, for transient sharing violations.
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    if write_batch(&target, &batch).is_ok() {
-                        let _ = fs::remove_file(target.join("save-error.log"));
-                    }
+                    if write_batch(&target, &batch, &removed).is_err() { continue; }
+                    let _ = fs::remove_file(target.join("save-error.log"));
                 }
+                removed.clear();
             }
         })?;
         let mut store = Self {
             first_run: !directory.join("state.json").exists() && !directory.join("state.json.bak").exists(),
             directory, notes: vec![], preferences: Preferences::default(), previous_source: String::new(),
-            dirty: false, bodies: HashSet::new(), writer: Some(sender), worker: Some(worker),
+            dirty: false, bodies: HashSet::new(), removed: HashSet::new(), writer: Some(sender), worker: Some(worker),
         };
         if let Some(value) = read_state(&store.directory) {
             store.preferences = preferences(&value);
@@ -177,6 +184,19 @@ impl Store {
     pub fn get(&self, id: Uuid) -> Option<&Note> { self.notes.iter().find(|note| note.id == id) }
     pub fn get_mut(&mut self, id: Uuid) -> Option<&mut Note> { self.notes.iter_mut().find(|note| note.id == id) }
 
+    pub fn trash(&mut self, id: Uuid) {
+        let Some(index) = self.notes.iter().position(|note| note.id == id) else { return; };
+        let note = &self.notes[index];
+        if note.title.trim().is_empty() && note.body.trim().is_empty() {
+            self.notes.remove(index);
+            self.bodies.remove(&id);
+            self.removed.insert(id);
+        } else {
+            self.notes[index].archived = true;
+        }
+        self.dirty = true;
+    }
+
     pub fn mark(&mut self, body: Option<Uuid>) {
         self.dirty = true;
         if let Some(id) = body { self.bodies.insert(id); }
@@ -195,8 +215,10 @@ impl Store {
         }))?;
         let bodies = self.notes.iter().filter(|note| self.bodies.contains(&note.id))
             .map(|note| (note.id, note.body.clone())).collect();
-        self.writer.as_ref().context("存储已经关闭")?.send((metadata, bodies)).map_err(|_| anyhow::anyhow!("存储线程已关闭"))?;
+        let batch = Batch { metadata, bodies, removed: self.removed.clone() };
+        self.writer.as_ref().context("存储已经关闭")?.send(batch).map_err(|_| anyhow::anyhow!("存储线程已关闭"))?;
         self.bodies.clear();
+        self.removed.clear();
         self.dirty = false;
         Ok(())
     }
@@ -267,19 +289,30 @@ fn load_notes(directory: &Path, source: &Value) -> Result<Vec<Note>> {
     Ok(notes)
 }
 
-fn write_batch(directory: &Path, (metadata, bodies): &Batch) -> Result<()> {
-    for (id, body) in bodies {
+fn write_batch(directory: &Path, batch: &Batch, removed: &HashSet<Uuid>) -> Result<()> {
+    for id in removed {
+        let path = directory.join("notes").join(format!("{}.md", id.simple()));
+        for file in [path.with_extension("md.bak"), path] {
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("无法删除空便签文件 {}", file.display())),
+            }
+        }
+    }
+    for (id, body) in &batch.bodies {
         let path = directory.join("notes").join(format!("{}.md", id.simple()));
         if let Ok(previous) = fs::read(&path) { atomic(&path.with_extension("md.bak"), &previous)?; }
         atomic(&path, body.as_bytes())?;
     }
-    let state = directory.join("state.json");
-    if let Ok(previous) = fs::read(&state) {
-        if serde_json::from_slice::<Value>(&previous).is_ok() {
-            atomic(&directory.join("state.json.bak"), &previous)?;
+    if let Some(mut previous) = read_state(directory) {
+        if let Some(notes) = previous.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.retain(|note| !note["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| removed.contains(&id)));
         }
+        atomic(&directory.join("state.json.bak"), &serde_json::to_vec_pretty(&previous)?)?;
     }
-    atomic(&state, metadata)
+    atomic(&directory.join("state.json"), &batch.metadata)
 }
 
 fn atomic(file: &Path, contents: &[u8]) -> Result<()> {

@@ -510,6 +510,11 @@ function noteUi(model) {
   }
 
   api.watch(update => {
+    if (update.trashRequested) {
+      flush();
+      action('trash');
+      return;
+    }
     if (update.note) note = { ...note, folded: update.note.folded };
     if (update.appearance) note.appearance = update.appearance;
     if ('wallpaper' in update) visual = update.wallpaper;

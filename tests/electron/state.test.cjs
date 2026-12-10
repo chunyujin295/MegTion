@@ -57,3 +57,37 @@ test('copies the v0.1 library, preserving exact Markdown, styles, bounds and rec
   assert.equal(stateAfter.preferences.noteFont, 'Microsoft YaHei UI');
   assert.equal(fs.readFileSync(mdFile, 'utf8'), raw);
 });
+
+test('trash permanently removes empty notes even when a save is queued', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'magtion-state-test-'));
+  t.after(() => {
+    if (path.dirname(path.resolve(directory)) === path.resolve(os.tmpdir()) &&
+        path.basename(directory).startsWith('magtion-state-test-'))
+      fs.rmSync(directory, { force: true, recursive: true });
+  });
+  const store = new Store(directory);
+  const blank = store.create({ title: ' ', body: 'Previous draft' });
+  const titled = store.create({ title: 'Keep this title' });
+  const written = store.create({ body: '- [ ] Keep this task' });
+  await store.flush();
+
+  blank.body = ' \r\n\t';
+  store.mark(blank);
+  const writing = store.flush();
+  store.trash(blank);
+  store.trash(titled);
+  store.trash(written);
+  await Promise.all([writing, store.flush()]);
+
+  const reopened = new Store(directory);
+  assert.equal(reopened.notes.has(blank.id), false);
+  assert.equal(reopened.notes.get(titled.id).archived, true);
+  assert.equal(reopened.notes.get(written.id).archived, true);
+  assert.equal(fs.existsSync(store.bodyPath(blank.id)), false);
+  assert.equal(fs.existsSync(store.bodyPath(blank.id) + '.bak'), false);
+
+  fs.writeFileSync(store.file, '{ invalid');
+  const recovered = new Store(directory);
+  assert.equal(recovered.notes.has(blank.id), false);
+  assert.equal(recovered.notes.get(written.id).body, '- [ ] Keep this task');
+});

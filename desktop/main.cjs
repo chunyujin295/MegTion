@@ -243,8 +243,15 @@ function newNote(anchor) {
   return addNote({ bounds: fit({ x, y, width, height }, area) });
 }
 
+function trashNote(note) {
+  const context = notes.get(note.id);
+  if (context?.ready && !context.window.isDestroyed() && !context.window.webContents.isDestroyed()) {
+    update(context.window, { trashRequested: true });
+  } else hideNote(note, true);
+}
+
 function hideNote(note, archived) {
-  if (archived) note.archived = true;
+  if (archived) store.trash(note);
   else note.hidden = true;
   if (pendingFocus === note.id) pendingFocus = undefined;
   closeInspector();
@@ -470,13 +477,15 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
       note.title = values.slice(0, 120); window.setTitle(displayName(note)); save(); refreshPanel();
     }
     if (action === 'fold') toggleFold(context);
+    if (action === 'trash') hideNote(note, true);
     if (action === 'appearance') openInspector(context);
     if (action === 'paste') return clipboard.readText();
     return;
   }
   if (kind === 'appearance') {
     if (action === 'style') applyAppearance(note, values);
-    if (action === 'hide' || action === 'trash') hideNote(note, action === 'trash');
+    if (action === 'hide') hideNote(note, false);
+    if (action === 'trash') trashNote(note);
     if (action === 'export') await exportMarkdown(note, window);
     return;
   }
@@ -496,7 +505,7 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
   const selected = store.notes.get(values?.id);
   if (!selected) return;
   if (action === 'locate' && !selected.archived) showOnDesktop(selected);
-  if (action === 'trash') hideNote(selected, true);
+  if (action === 'trash') trashNote(selected);
   if (action === 'export') await exportMarkdown(selected, window);
   if (action === 'restore') {
     selected.archived = false;
