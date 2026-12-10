@@ -1,14 +1,18 @@
 <p align="center">
-  <img src="./doc/img/logo.png" alt="LOGO" width="200">
+  <img src="./doc/img/logo.png" alt="MagTion 图标" width="200">
 </p>
 
 # MagTion
 
-MagTion 是 Windows 11 桌面便签。便签留在桌面层，普通窗口只遮住与便签重叠的部分。露出来的部分可以直接点击、移动、拉伸或编辑。
+MagTion 是一款支持 Markdown 的 Windows 11 桌面便签，适合随手记事、跟进待办，或把常看的清单和表格留在桌面。便签正文保存在本地 Markdown 文件中，方便备份和在其他编辑器中打开。
 
-## 运行
+便签位于桌面图标上方、普通窗口下方。打开其他应用时，窗口只会盖住与便签重叠的部分，露出的区域仍可点击、编辑、拖动或调整大小。
+
+## 快速开始
 
 退出正在运行的旧版，解压 Windows x64 便携包，运行 **MagTion.exe**。右键系统托盘图标可以新建、导入 Markdown、打开「所有便签」或进入设置。界面使用系统的 Microsoft Edge WebView2 Runtime。
+
+## 日常使用
 
 - 点击正文直接输入 Markdown，右键可切换到 Markdown 源码。行首输入 `- [ ] ` 或 `- [x] ` 会生成待办。输入 `| | |` 后回车可以新建两列表格，也可以输入带表头和分隔行的 Markdown 表格。
 - 右键点击表格会打开尺寸网格。可以直接点选行列数或输入数值，也可选中、删除整张表格，或增删当前行列。表格内按 **Ctrl + Enter** 可在下方插入一行。
