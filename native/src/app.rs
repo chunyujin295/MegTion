@@ -1,0 +1,762 @@
+use crate::{frost::{CompositorContext, FrostBackdrop}, platform, store::{Bounds, Store}};
+use anyhow::{Context, Result};
+use include_dir::{Dir, include_dir};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event_loop::{EventLoopProxy, EventLoopWindowTarget},
+    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
+    window::{Window, WindowBuilder, WindowId},
+};
+use tray_icon::{
+    Icon, TrayIcon, TrayIconBuilder,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+};
+use uuid::Uuid;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, http::Response};
+
+static ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../dist");
+const BRIDGE: &str = include_str!("../bridge.js");
+const ORIGIN: &str = "http://magtion.localhost/";
+const PAGE: &str = "magtion://localhost/index.html";
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Message {
+    id: Option<u64>,
+    action: String,
+    #[serde(default)]
+    values: Value,
+}
+
+pub(crate) enum Event {
+    Web(WindowId, Message),
+    Menu(String),
+    Tray,
+    Desktop,
+    New,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Note(Uuid),
+    Appearance(Uuid),
+    Panel,
+}
+
+struct View {
+    web: WebView,
+    frost: Option<FrostBackdrop>,
+    window: Window,
+    role: Role,
+    ready: bool,
+}
+
+impl View {
+    fn send(&self, value: &Value) {
+        let code = format!("window.__magtionDeliver({value})");
+        if let Err(error) = self.web.evaluate_script(&code) {
+            eprintln!("WebView message: {error}");
+        }
+    }
+
+    fn update(&self, value: Value) {
+        self.send(&json!({ "update": value }));
+    }
+}
+
+struct Drag {
+    window: WindowId,
+    note: Uuid,
+    edge: String,
+    point: POINT,
+    last: POINT,
+    original: RECT,
+    screen: RECT,
+    min_width: i32,
+    min_height: i32,
+}
+
+pub(crate) struct App {
+    // The WebView controllers are dropped before their windows and shared profile.
+    views: HashMap<WindowId, View>,
+    order: Vec<Uuid>,
+    panel: Option<WindowId>,
+    inspector: Option<WindowId>,
+    view: &'static str,
+    store: Store,
+    _lock: fs::File,
+    _tray: TrayIcon,
+    toggle_item: MenuItem,
+    hotkey: bool,
+    startup: bool,
+    hidden: bool,
+    save_by: Option<Instant>,
+    restack_by: Instant,
+    pending_focus: Option<Uuid>,
+    drag: Option<Drag>,
+    dragging_at: Instant,
+    proxy: EventLoopProxy<Event>,
+    context: WebContext,
+    compositor: Option<CompositorContext>,
+}
+
+impl App {
+    pub fn new(
+        base: &Path,
+        directory: PathBuf,
+        proxy: EventLoopProxy<Event>,
+        hotkey: bool,
+        migrate: bool,
+    ) -> Result<Self> {
+        fs::create_dir_all(&directory)?;
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0)
+            .open(directory.join("magtion.lock")).context("此目录中的 MagTion 已在运行，或数据目录不可写。")?;
+        let context = WebContext::new(Some(directory.join("runtime-v3")));
+        let mut store = Store::open(directory.clone())?;
+        if store.first_run && store.notes.is_empty() && migrate {
+            let parent = base.parent().unwrap_or(base);
+            for name in ["MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64"] {
+                let source = parent.join(name).join("data");
+                if source.join("state.json").exists() && store.import_library(&source).is_ok() { break; }
+            }
+        }
+        if store.notes.is_empty() && store.first_run {
+            store.add("随手记".into(),
+                "## 写点什么\n\n点击正文就能编辑。工具栏可插入 **Markdown** 表格、代码块和待办。".into(),
+                default_bounds(0));
+        }
+        store.flush()?;
+
+        let icon_file = directory.join("tray.ico");
+        let icon_bytes = ASSETS.get_file("MagTion.ico").context("程序图标缺失")?.contents();
+        if !icon_file.exists() { fs::write(&icon_file, icon_bytes)?; }
+        let icon = Icon::from_path(icon_file, None)?;
+        let menu = Menu::new();
+        let add = MenuItem::with_id("new", "新建便签", true, None);
+        let list = MenuItem::with_id("library", "所有便签", true, None);
+        let import = MenuItem::with_id("import", "导入 Markdown…", true, None);
+        let toggle_item = MenuItem::with_id("toggle", "暂时隐藏全部", true, None);
+        let settings = MenuItem::with_id("settings", "设置", true, None);
+        let quit = MenuItem::with_id("quit", "退出 MagTion", true, None);
+        menu.append_items(&[&add, &list, &import, &toggle_item, &PredefinedMenuItem::separator(), &settings, &quit])?;
+        let tray = TrayIconBuilder::new()
+            .with_tooltip("MagTion 桌面便签").with_icon(icon).with_menu(Box::new(menu))
+            .with_menu_on_left_click(false).build()?;
+        let now = Instant::now();
+        Ok(Self {
+            views: HashMap::new(), order: vec![], panel: None, inspector: None, view: "library",
+            store, _lock: lock, _tray: tray, toggle_item, hotkey, startup: startup_enabled(),
+            hidden: false, save_by: None, restack_by: now, pending_focus: None, drag: None,
+            dragging_at: now, proxy, context, compositor: None,
+        })
+    }
+
+    pub fn open_notes(&mut self, target: &EventLoopWindowTarget<Event>) -> Result<()> {
+        if self.hidden { return Ok(()); }
+        let visible = self.store.notes.iter().filter(|note| note.visible()).map(|note| note.id).collect::<Vec<_>>();
+        for id in visible {
+            if self.note_window(id).is_some() { continue; }
+            let note = self.store.get(id).unwrap();
+            let bounds = fit(note.bounds.unwrap_or_else(|| default_bounds(self.order.len())));
+            let folded = note.folded;
+            let scale = note.appearance.text_scale;
+            let window = WindowBuilder::new().with_title(note.label()).with_decorations(false).with_resizable(false)
+                .with_transparent(true).with_no_redirection_bitmap(true).with_visible(false).with_focused(false).with_skip_taskbar(true)
+                .with_window_classname("MagTionDesktopCard")
+                .with_inner_size(PhysicalSize::new(bounds.width, bounds.height))
+                .with_position(PhysicalPosition::new(bounds.x, bounds.y)).build(target)?;
+            let hwnd = platform::hwnd(&window);
+            platform::configure_note(hwnd);
+            let mut frame = to_rect(bounds);
+            if folded { frame.bottom = frame.top + collapsed_height(hwnd, scale); }
+            platform::position(hwnd, frame);
+            self.add_view(window, Role::Note(id), true)?;
+            self.store.get_mut(id).unwrap().bounds = Some(bounds);
+            self.order.push(id);
+        }
+        Ok(())
+    }
+
+    fn add_view(&mut self, window: Window, role: Role, transparent: bool) -> Result<WindowId> {
+        let id = window.id();
+        let proxy = self.proxy.clone();
+        let web = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_transparent(transparent)
+            .with_focused(false)
+            .with_initialization_script(BRIDGE)
+            .with_custom_protocol("magtion".into(), |_, request| {
+                let path = request.uri().path().trim_start_matches('/');
+                if let Some(file) = ASSETS.get_file(path) {
+                    let mime = match path.rsplit('.').next() {
+                        Some("html") => "text/html; charset=utf-8",
+                        Some("js") => "application/javascript; charset=utf-8",
+                        Some("css") => "text/css; charset=utf-8",
+                        Some("svg") => "image/svg+xml",
+                        _ => "application/octet-stream",
+                    };
+                    Response::builder().header("Content-Type", mime).body(Cow::Borrowed(file.contents())).unwrap()
+                } else {
+                    Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap()
+                }
+            })
+            .with_navigation_handler(|url| url == PAGE || url == format!("{ORIGIN}index.html"))
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .with_ipc_handler(move |request| {
+                if !matches!(request.uri().host(), Some("magtion.localhost" | "localhost")) { return; }
+                if let Ok(message) = serde_json::from_str(request.body()) {
+                    let _ = proxy.send_event(Event::Web(id, message));
+                }
+            })
+            .with_url(PAGE).build(&window)?;
+        self.views.insert(id, View { web, frost: None, window, role, ready: false });
+        Ok(id)
+    }
+
+    pub fn open_panel(&mut self, target: &EventLoopWindowTarget<Event>, tab: &'static str) -> Result<()> {
+        self.close_inspector();
+        self.view = tab;
+        if let Some(id) = self.panel {
+            if let Some(view) = self.views.get(&id) {
+                view.update(json!({ "view": tab, "library": self.library(), "preferences": self.store.preferences }));
+                if view.ready { view.window.set_visible(true); view.window.set_focus(); }
+                return Ok(());
+            }
+        }
+        let window = WindowBuilder::new().with_title("MagTion").with_decorations(false)
+            .with_visible(false).with_window_classname("MagTionLibrary")
+            .with_inner_size(LogicalSize::new(620, 550)).with_min_inner_size(LogicalSize::new(395, 415)).build(target)?;
+        self.panel = Some(self.add_view(window, Role::Panel, false)?);
+        Ok(())
+    }
+
+    fn open_inspector(&mut self, target: &EventLoopWindowTarget<Event>, id: Uuid) -> Result<()> {
+        if self.inspector.and_then(|key| self.views.get(&key)).is_some_and(|view| view.role == Role::Appearance(id)) {
+            self.close_inspector();
+            return Ok(());
+        }
+        self.close_inspector();
+        let Some(card) = self.note_window(id).and_then(|key| self.views.get(&key)) else { return Ok(()); };
+        let hwnd = platform::hwnd(&card.window);
+        let bounds = platform::rect(hwnd);
+        let screen = platform::window_work_area(hwnd);
+        let dpi = platform::dpi(hwnd);
+        let w = (266.0 * dpi) as i32;
+        let h = ((388.0 * dpi) as i32).min(screen.bottom - screen.top);
+        let x = (bounds.right - w).clamp(screen.left, (screen.right - w).max(screen.left));
+        let y = (bounds.top + (48.0 * dpi) as i32).clamp(screen.top, screen.bottom - h);
+        let window = WindowBuilder::new().with_title("便签外观").with_decorations(false)
+            .with_skip_taskbar(true).with_visible(false).with_resizable(false).with_owner_window(card.window.hwnd())
+            .with_position(PhysicalPosition::new(x, y)).with_inner_size(PhysicalSize::new(w, h)).build(target)?;
+        self.inspector = Some(self.add_view(window, Role::Appearance(id), false)?);
+        Ok(())
+    }
+
+    fn close_inspector(&mut self) {
+        if let Some(id) = self.inspector.take() { self.views.remove(&id); }
+    }
+
+    pub fn close(&mut self, id: WindowId) {
+        let Some(view) = self.views.get(&id) else { return; };
+        match view.role {
+            Role::Panel => view.window.set_visible(false),
+            Role::Appearance(_) => self.close_inspector(),
+            Role::Note(note) => self.hide_note(note, false),
+        }
+    }
+
+    pub fn event(&mut self, target: &EventLoopWindowTarget<Event>, event: Event) -> Result<bool> {
+        match event {
+            Event::Desktop => self.restack(),
+            Event::Tray => self.open_panel(target, "library")?,
+            Event::New => self.new_note(target)?,
+            Event::Menu(menu) => match menu.as_str() {
+                "new" => self.new_note(target)?,
+                "library" => self.open_panel(target, "library")?,
+                "settings" => self.open_panel(target, "settings")?,
+                "import" => { self.import_markdown(target)?; }
+                "quit" => return Ok(true),
+                "toggle" => {
+                    self.hidden = !self.hidden;
+                    self.toggle_item.set_text(if self.hidden { "恢复显示便签" } else { "暂时隐藏全部" });
+                    if self.hidden {
+                        self.close_inspector();
+                        for view in self.views.values() {
+                            if matches!(view.role, Role::Note(_)) {
+                                view.window.set_visible(false);
+                                if let Some(back) = &view.frost { back.window.set_visible(false); }
+                            }
+                        }
+                    } else { self.open_notes(target)?; self.restack(); }
+                }
+                _ => {}
+            },
+            Event::Web(id, message) => {
+                let Some(role) = self.views.get(&id).map(|view| view.role) else { return Ok(false); };
+                let answer = self.command(target, id, role, &message.action, message.values);
+                if let Some(request) = message.id {
+                    if let Some(view) = self.views.get(&id) {
+                        view.send(&match answer {
+                            Ok(value) => json!({ "id": request, "result": value }),
+                            Err(error) => json!({ "id": request, "error": error.to_string() }),
+                        });
+                    }
+                } else if let Err(error) = answer { eprintln!("{error:#}"); }
+            }
+        }
+        Ok(false)
+    }
+
+    fn command(
+        &mut self, target: &EventLoopWindowTarget<Event>, key: WindowId, role: Role,
+        action: &str, values: Value,
+    ) -> Result<Value> {
+        if action == "init" {
+            return Ok(match role {
+                Role::Note(id) => json!({ "kind": "note", "note": self.store.get(id) }),
+                Role::Appearance(id) => json!({ "kind": "appearance", "note": self.store.get(id) }),
+                Role::Panel => json!({
+                    "kind": "panel", "view": self.view, "library": self.library(), "preferences": self.store.preferences,
+                    "startup": self.startup, "startupAvailable": true, "dataDir": self.store.directory,
+                    "activeHotkey": self.hotkey,
+                }),
+            });
+        }
+        if action == "ready" {
+            self.views.get_mut(&key).unwrap().ready = true;
+            if let Role::Note(id) = role {
+                if let Err(error) = self.sync_frost(target, id) { eprintln!("实时磨砂：{error:#}"); }
+                self.restack();
+            } else {
+                let view = self.views.get(&key).unwrap();
+                view.window.set_visible(true);
+                view.window.set_focus();
+            }
+            return Ok(Value::Null);
+        }
+        if action == "close" { self.close(key); return Ok(Value::Null); }
+        if action == "open-link" {
+            if let Some(link) = values.as_str() { platform::open_link(link); }
+            return Ok(Value::Null);
+        }
+
+        match role {
+            Role::Note(id) => match action {
+                "title" => {
+                    let note = self.store.get_mut(id).unwrap();
+                    if let Some(title) = values.as_str() {
+                        note.title = title.chars().take(120).collect();
+                        self.views[&key].window.set_title(note.label());
+                        self.changed(None);
+                        self.refresh_panel();
+                    }
+                }
+                "body" => if let Some(body) = values.as_str() {
+                    self.store.get_mut(id).unwrap().body = body.to_owned();
+                    self.changed(Some(id));
+                    self.refresh_panel();
+                },
+                "fold" => self.toggle_fold(id)?,
+                "appearance" => self.open_inspector(target, id)?,
+                "drag" => self.drag_call(key, id, &values),
+                _ => {}
+            },
+            Role::Appearance(id) => match action {
+                "style" => {
+                    self.store.get_mut(id).unwrap().appearance.apply(&values);
+                    self.changed(None);
+                    if let Some(window) = self.note_window(id) {
+                        let note = self.store.get(id).unwrap();
+                        self.views[&window].update(json!({ "appearance": note.appearance }));
+                        if note.folded { self.size_note(id); }
+                    }
+                    self.sync_frost(target, id)?;
+                    self.restack();
+                    self.refresh_panel();
+                }
+                "hide" => self.hide_note(id, false),
+                "trash" => self.hide_note(id, true),
+                "export" => self.export_markdown(id)?,
+                _ => {}
+            },
+            Role::Panel => {
+                let selected = values["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                match action {
+                    "new" => self.new_note(target)?,
+                    "import" => { self.import_markdown(target)?; }
+                    "export" => if let Some(id) = selected { self.export_markdown(id)?; },
+                    "locate" => if let Some(id) = selected { self.locate(target, id)?; },
+                    "trash" => if let Some(id) = selected { self.hide_note(id, true); },
+                    "restore" => if let Some(note) = selected.and_then(|id| self.store.get_mut(id)) {
+                        note.archived = false;
+                        self.open_notes(target)?;
+                        self.changed(None);
+                        self.refresh_panel();
+                    },
+                    "preferences" => {
+                        self.store.preferences.appearance.apply(&values["appearance"]);
+                        if let Some(snap) = values["snap"].as_bool() { self.store.preferences.snap = snap; }
+                        self.changed(None);
+                    }
+                    "startup" => if let Some(startup) = values.as_bool() {
+                        set_startup(startup)?;
+                        self.startup = startup;
+                    },
+                    "open-data" => platform::shell_open(&self.store.directory.to_string_lossy()),
+                    "import-old" => if let Some(path) = rfd::FileDialog::new().set_title("选择旧版程序的 data 目录").pick_folder() {
+                        let count = self.store.import_library(&path)?;
+                        self.open_notes(target)?;
+                        self.changed(None);
+                        self.refresh_panel();
+                        return Ok(json!({ "message": format!("已导入 {count} 张便签") }));
+                    },
+                    _ => {}
+                }
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    fn new_note(&mut self, target: &EventLoopWindowTarget<Event>) -> Result<()> {
+        let id = self.store.add(String::new(), String::new(), default_bounds(self.order.len()));
+        self.pending_focus = Some(id);
+        self.locate(target, id)?;
+        self.refresh_panel();
+        Ok(())
+    }
+
+    fn locate(&mut self, target: &EventLoopWindowTarget<Event>, id: Uuid) -> Result<()> {
+        let Some(note) = self.store.get_mut(id) else { return Ok(()); };
+        if note.archived { return Ok(()); }
+        note.hidden = false;
+        self.hidden = false;
+        self.toggle_item.set_text("暂时隐藏全部");
+        if let Some(panel) = self.panel.and_then(|key| self.views.get(&key)) { panel.window.set_visible(false); }
+        self.open_notes(target)?;
+        self.restack();
+        self.changed(None);
+        Ok(())
+    }
+
+    fn hide_note(&mut self, id: Uuid, archived: bool) {
+        if let Some(note) = self.store.get_mut(id) {
+            if archived { note.archived = true; } else { note.hidden = true; }
+        }
+        self.close_inspector();
+        if let Some(window) = self.note_window(id) { self.views.remove(&window); }
+        self.order.retain(|&item| item != id);
+        if self.pending_focus == Some(id) { self.pending_focus = None; }
+        self.changed(None);
+        self.refresh_panel();
+    }
+
+    fn note_window(&self, id: Uuid) -> Option<WindowId> {
+        self.views.iter().find_map(|(window, view)| (view.role == Role::Note(id)).then_some(*window))
+    }
+
+    fn toggle_fold(&mut self, id: Uuid) -> Result<()> {
+        self.close_inspector();
+        let note = self.store.get_mut(id).context("便签已关闭")?;
+        note.folded = !note.folded;
+        if let Some(window) = self.note_window(id) {
+            self.views[&window].update(json!({ "note": self.store.get(id) }));
+        }
+        self.size_note(id);
+        self.changed(None);
+        self.refresh_panel();
+        Ok(())
+    }
+
+    fn size_note(&mut self, id: Uuid) {
+        if let Some(window) = self.note_window(id) {
+            let note = self.store.get(id).unwrap();
+            let view = &self.views[&window];
+            let hwnd = platform::hwnd(&view.window);
+            let mut frame = to_rect(note.bounds.unwrap());
+            if note.folded { frame.bottom = frame.top + collapsed_height(hwnd, note.appearance.text_scale); }
+            platform::position(hwnd, frame);
+            self.align_frost(window);
+        }
+    }
+
+    fn sync_frost(&mut self, target: &EventLoopWindowTarget<Event>, id: Uuid) -> Result<()> {
+        let Some(key) = self.note_window(id) else { return Ok(()); };
+        let glass = self.store.get(id).unwrap().appearance.glass();
+        let view = self.views.get_mut(&key).unwrap();
+        if glass && view.frost.is_none() {
+            let window = WindowBuilder::new().with_title("MagTion")
+                .with_visible(false).with_focused(false).with_focusable(false)
+                .with_skip_taskbar(true).with_no_redirection_bitmap(true).with_decorations(false)
+                .with_window_classname("MagTionFrostBacking").build(target)?;
+            let hwnd = platform::hwnd(&window);
+            platform::configure_note(hwnd);
+            if self.compositor.is_none() { self.compositor = Some(CompositorContext::new()?); }
+            view.frost = Some(self.compositor.as_ref().unwrap().attach(window)?);
+        } else if !glass {
+            view.frost = None;
+        }
+        self.align_frost(key);
+        Ok(())
+    }
+
+    fn align_frost(&self, id: WindowId) {
+        let view = &self.views[&id];
+        let Some(back) = &view.frost else { return; };
+        let hwnd = platform::hwnd(&view.window);
+        let mut rect = platform::client_rect(hwnd);
+        let dpi = platform::dpi(hwnd);
+        rect.left += (7.0 * dpi).round() as i32;
+        rect.right -= (7.0 * dpi).round() as i32;
+        rect.top += (13.0 * dpi).round() as i32;
+        rect.bottom -= (9.0 * dpi).round() as i32;
+        platform::position(platform::hwnd(&back.window), rect);
+        back.resize(rect.right - rect.left, rect.bottom - rect.top);
+    }
+
+    pub fn restack(&mut self) {
+        self.restack_by = Instant::now() + Duration::from_millis(290);
+        if self.hidden { return; }
+        let mut stack: Vec<HWND> = vec![];
+        if let Some(id) = self.inspector {
+            if let Some(view) = self.views.get(&id).filter(|view| view.ready) { stack.push(platform::hwnd(&view.window)); }
+        }
+        for id in self.order.iter().rev() {
+            let Some(view) = self.note_window(*id).and_then(|key| self.views.get(&key)).filter(|view| view.ready) else { continue; };
+            stack.push(platform::hwnd(&view.window));
+            if let Some(back) = &view.frost { stack.push(platform::hwnd(&back.window)); }
+        }
+        platform::stack_desktop(&stack);
+        if let Some(id) = self.pending_focus {
+            if let Some(view) = self.note_window(id).and_then(|key| self.views.get(&key)).filter(|view| view.ready) {
+                if platform::exposed(platform::hwnd(&view.window)) {
+                    view.window.set_focus();
+                    view.update(json!({ "focusTitle": true }));
+                    self.pending_focus = None;
+                }
+            }
+        }
+    }
+
+    fn drag_call(&mut self, key: WindowId, id: Uuid, payload: &Value) {
+        match payload["phase"].as_str().unwrap_or_default() {
+            "start" => {
+                if self.drag.is_some() { return; }
+                let edge = payload["edge"].as_str().unwrap_or_default();
+                if !matches!(edge, "move" | "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se") { return; }
+                if edge != "move" && self.store.get(id).unwrap().folded { return; }
+                self.close_inspector();
+                let hwnd = platform::hwnd(&self.views[&key].window);
+                let point = platform::cursor();
+                let dpi = platform::dpi(hwnd);
+                self.drag = Some(Drag { window: key, note: id, edge: edge.to_owned(), last: point, point,
+                    original: platform::rect(hwnd), screen: platform::window_work_area(hwnd),
+                    min_width: (184.0 * dpi) as i32, min_height: (104.0 * dpi) as i32 });
+                self.dragging_at = Instant::now() + Duration::from_millis(12);
+            }
+            "end" => if self.drag.as_ref().is_some_and(|drag| drag.window == key) {
+                self.move_drag();
+                self.finish_drag();
+            },
+            _ => {}
+        }
+    }
+
+    fn move_drag(&mut self) {
+        let Some(drag) = self.drag.as_mut() else { return; };
+        self.dragging_at = Instant::now() + Duration::from_millis(12);
+        let cursor = platform::cursor();
+        if cursor.x == drag.last.x && cursor.y == drag.last.y { return; }
+        drag.last = cursor;
+        let (dx, dy) = (cursor.x - drag.point.x, cursor.y - drag.point.y);
+        let mut frame = drag.original;
+        if drag.edge == "move" {
+            let width = frame.right - frame.left;
+            let height = frame.bottom - frame.top;
+            let work = platform::work_area(cursor);
+            frame.left = (frame.left + dx).clamp(work.left, (work.right - width).max(work.left));
+            frame.top = (frame.top + dy).clamp(work.top, (work.bottom - height).max(work.top));
+            frame.right = frame.left + width;
+            frame.bottom = frame.top + height;
+        } else {
+            if drag.edge.contains('w') { frame.left = (frame.left + dx).max(drag.screen.left).min(frame.right - drag.min_width); }
+            if drag.edge.contains('e') { frame.right = (frame.right + dx).min(drag.screen.right).max(frame.left + drag.min_width); }
+            if drag.edge.contains('n') { frame.top = (frame.top + dy).max(drag.screen.top).min(frame.bottom - drag.min_height); }
+            if drag.edge.contains('s') { frame.bottom = (frame.bottom + dy).min(drag.screen.bottom).max(frame.top + drag.min_height); }
+        }
+        let key = drag.window;
+        if let Some(view) = self.views.get(&key) {
+            platform::position(platform::hwnd(&view.window), frame);
+            self.align_frost(key);
+        }
+    }
+
+    fn finish_drag(&mut self) {
+        let Some(drag) = self.drag.take() else { return; };
+        let Some(view) = self.views.get(&drag.window) else { return; };
+        let hwnd = platform::hwnd(&view.window);
+        let mut rect = platform::rect(hwnd);
+        if drag.edge == "move" && self.store.preferences.snap {
+            let work = platform::window_work_area(hwnd);
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            rect.left = ((rect.left as f64 / 8.0).round() as i32 * 8).clamp(work.left, (work.right - width).max(work.left));
+            rect.top = ((rect.top as f64 / 8.0).round() as i32 * 8).clamp(work.top, (work.bottom - height).max(work.top));
+            rect.right = rect.left + width;
+            rect.bottom = rect.top + height;
+            platform::position(hwnd, rect);
+            self.align_frost(drag.window);
+        }
+        if let Some(note) = self.store.get_mut(drag.note) {
+            let mut bounds = from_rect(rect);
+            if note.folded { bounds.height = note.bounds.unwrap().height; }
+            note.bounds = Some(bounds);
+            self.changed(None);
+        }
+    }
+
+    fn library(&self) -> Value {
+        let rows = self.store.notes.iter().rev().map(|note| json!({
+            "id": note.id, "title": note.label(), "preview": note.body, "hidden": note.hidden, "folded": note.folded,
+            "archived": note.archived, "color": note.appearance.color,
+        })).collect::<Vec<_>>();
+        json!(rows)
+    }
+
+    fn refresh_panel(&self) {
+        if let Some(view) = self.panel.and_then(|id| self.views.get(&id)) {
+            if view.ready && view.window.is_visible() {
+                view.update(json!({ "library": self.library(), "preferences": self.store.preferences }));
+            }
+        }
+    }
+
+    fn import_markdown(&mut self, target: &EventLoopWindowTarget<Event>) -> Result<()> {
+        let Some(files) = rfd::FileDialog::new().set_title("导入 Markdown")
+            .add_filter("Markdown", &["md", "markdown", "mdown"]).pick_files() else { return Ok(()); };
+        let mut errors = Vec::new();
+        for file in files {
+            match read_markdown(&file) {
+                Ok(body) => {
+                    let title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    self.store.add(title, body, default_bounds(self.store.notes.len()));
+                }
+                Err(error) => errors.push(format!("{}：{}", file.display(), error)),
+            }
+        }
+        self.open_notes(target)?;
+        self.changed(None);
+        self.refresh_panel();
+        if !errors.is_empty() { anyhow::bail!(errors.join("\n")); }
+        Ok(())
+    }
+
+    fn export_markdown(&self, id: Uuid) -> Result<()> {
+        let Some(note) = self.store.get(id) else { return Ok(()); };
+        let mut name = note.label().chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect::<String>();
+        name.push_str(".md");
+        let Some(mut path) = rfd::FileDialog::new().set_title("导出 Markdown").set_file_name(name)
+            .add_filter("Markdown", &["md"]).save_file() else { return Ok(()); };
+        if path.extension().is_none() { path.set_extension("md"); }
+        let parent = path.parent().context("请选择一个目录")?.canonicalize()?;
+        if parent.starts_with(self.store.directory.canonicalize()?) { anyhow::bail!("请选择 MagTion 数据目录之外的位置。"); }
+        fs::write(path, &note.body)?;
+        Ok(())
+    }
+
+    fn changed(&mut self, note: Option<Uuid>) {
+        self.store.mark(note);
+        self.save_by = Some(Instant::now() + Duration::from_millis(410));
+    }
+
+    pub fn tick(&mut self) -> Instant {
+        let now = Instant::now();
+        if self.save_by.is_some_and(|when| when <= now) {
+            if let Err(error) = self.store.flush() { eprintln!("{error:#}"); }
+            self.save_by = None;
+        }
+        if self.restack_by <= now { self.restack(); }
+        if self.drag.is_some() && self.dragging_at <= now {
+            self.move_drag();
+            if !platform::primary_held() { self.finish_drag(); }
+        }
+        [Some(self.restack_by), self.save_by, self.drag.as_ref().map(|_| self.dragging_at)]
+            .into_iter().flatten().min().unwrap_or(now + Duration::from_secs(1))
+    }
+
+    pub fn finish(&mut self) {
+        self.finish_drag();
+        self.store.finish();
+    }
+}
+
+fn collapsed_height(window: HWND, scale: i32) -> i32 {
+    ((22.0 + 44.0_f64.max(24.0 + 20.0 * f64::from(scale) / 100.0)) * platform::dpi(window)).ceil() as i32
+}
+
+fn to_rect(bounds: Bounds) -> RECT {
+    RECT { left: bounds.x, top: bounds.y, right: bounds.x + bounds.width, bottom: bounds.y + bounds.height }
+}
+
+fn from_rect(rect: RECT) -> Bounds {
+    Bounds { x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top }
+}
+
+fn fit(mut bounds: Bounds) -> Bounds {
+    let area = platform::work_area(POINT { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 });
+    bounds.width = bounds.width.clamp(184, (area.right - area.left).max(184));
+    bounds.height = bounds.height.clamp(104, (area.bottom - area.top).max(104));
+    bounds.x = bounds.x.clamp(area.left, (area.right - bounds.width).max(area.left));
+    bounds.y = bounds.y.clamp(area.top, (area.bottom - bounds.height).max(area.top));
+    bounds
+}
+
+fn default_bounds(placed: usize) -> Bounds {
+    let point = platform::cursor();
+    let work = platform::work_area(point);
+    let dpi = platform::monitor_scale(point);
+    let distance = ((placed % 8) as f64 * 22.0 * dpi) as i32;
+    fit(Bounds { x: work.left + (45.0 * dpi) as i32 + distance, y: work.top + (47.0 * dpi) as i32 + distance,
+        width: (298.0 * dpi).round() as i32, height: (266.0 * dpi).round() as i32 })
+}
+
+fn read_markdown(path: &Path) -> Result<String> {
+    let raw = fs::read(path)?;
+    if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
+        let le = raw[0] == 0xff;
+        if (raw.len() - 2) % 2 != 0 { anyhow::bail!("UTF-16 文件不完整。"); }
+        let words: Vec<_> = raw[2..].chunks_exact(2).map(|pair| {
+            if le { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) }
+        }).collect();
+        return Ok(String::from_utf16(&words)?);
+    }
+    Ok(std::str::from_utf8(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw))?.to_owned())
+}
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn startup_enabled() -> bool {
+    std::process::Command::new("reg.exe").args(["query", RUN_KEY, "/v", "MagTion"])
+        .creation_flags(0x0800_0000).output().is_ok_and(|result| result.status.success())
+}
+
+fn set_startup(enabled: bool) -> Result<()> {
+    let mut command = std::process::Command::new("reg.exe");
+    if enabled {
+        let exe = std::env::current_exe()?;
+        command.args(["add", RUN_KEY, "/v", "MagTion", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"]);
+    } else {
+        if !startup_enabled() { return Ok(()); }
+        command.args(["delete", RUN_KEY, "/v", "MagTion", "/f"]);
+    }
+    if !command.creation_flags(0x0800_0000).status()?.success() { anyhow::bail!("无法修改开机启动设置。"); }
+    Ok(())
+}

@@ -1,0 +1,30 @@
+{
+  "name": "magtion",
+  "productName": "MagTion",
+  "version": "0.3.0",
+  "private": true,
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "start": "node tools/start-native.mjs",
+    "start:electron": "npm run build && electron .",
+    "test": "node --test tests/electron/*.test.cjs",
+    "package": "node tools/package-native.mjs"
+  },
+  "dependencies": {
+    "koffi": "3.5.0"
+  },
+  "devDependencies": {
+    "@tiptap/core": "3.35.2",
+    "@tiptap/extension-image": "3.35.2",
+    "@tiptap/extension-list": "3.35.2",
+    "@tiptap/extension-table": "3.35.2",
+    "@tiptap/markdown": "3.35.2",
+    "@tiptap/pm": "3.35.2",
+    "@tiptap/starter-kit": "3.35.2",
+    "electron": "45.6.2",
+    "esbuild": "0.28.2",
+    "lucide-static": "1.89.0",
+    "rcedit": "5.0.2"
+  }
+}

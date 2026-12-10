@@ -1,0 +1,8 @@
+bin/
+obj/
+artifacts/
+data/
+.vs/
+node_modules/
+dist/
+native/target/
