@@ -229,6 +229,20 @@ function addNote(values, show = true) {
   return note;
 }
 
+function newNote(anchor) {
+  const anchorWindow = anchor && notes.get(anchor.id)?.window;
+  const frame = anchorWindow && !anchorWindow.isDestroyed() ? anchorWindow.getBounds() : null;
+  const area = frame ? workFor(frame) : screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const width = 301;
+  const height = 250;
+  const offset = 22;
+  const shift = (origin, size, end) => origin + offset + size <= end ? origin + offset : origin - offset;
+  const x = frame ? shift(frame.x, width, area.x + area.width) : area.x;
+  const y = frame ? shift(frame.y, height, area.y + area.height) : area.y;
+  closeInspector();
+  return addNote({ bounds: fit({ x, y, width, height }, area) });
+}
+
 function hideNote(note, archived) {
   if (archived) note.archived = true;
   else note.hidden = true;
@@ -339,7 +353,7 @@ function applyAppearance(note, values) {
 function refreshTray() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: hotkey ? '新建便签    Ctrl+Alt+N' : '新建便签', click: () => addNote({}) },
+    { label: hotkey ? '新建便签    Ctrl+Alt+N' : '新建便签', click: () => newNote() },
     { label: '所有便签', click: () => openPanel() },
     { label: '导入 Markdown…', click: () => importMarkdown() },
     { label: hiddenAll ? '恢复显示便签' : '暂时隐藏全部', click: () => {
@@ -449,6 +463,7 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
     else window.destroy();
     return;
   }
+  if (action === 'new') { newNote(note); return; }
   if (kind === 'note') {
     if (action === 'body' && typeof values === 'string') { note.body = values; save(note); }
     if (action === 'title' && typeof values === 'string') {
@@ -465,7 +480,6 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
     if (action === 'export') await exportMarkdown(note, window);
     return;
   }
-  if (action === 'new') addNote({});
   if (action === 'import') await importMarkdown(window);
   if (action === 'import-old') return importOld(window);
   if (action === 'open-data') await shell.openPath(dataDir);
@@ -573,7 +587,11 @@ async function setup() {
   tray = new Tray(nativeImage.createFromPath(iconPath));
   tray.setToolTip('MagTion 桌面便签');
   tray.on('click', () => openPanel());
-  hotkey = globalShortcut.register('Control+Alt+N', () => addNote({}));
+  hotkey = globalShortcut.register('Control+Alt+N', () => {
+    const active = native.foregroundHandle();
+    const context = [...senders.values()].find(item => !item.window.isDestroyed() && native.handleOf(item.window) === active);
+    newNote(context?.note);
+  });
   refreshTray();
   try { disposeWatcher = native.watchForeground(queueReconcile); }
   catch (error) { console.error('Foreground event subscription:', error.message); }

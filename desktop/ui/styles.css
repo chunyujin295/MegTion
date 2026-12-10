@@ -143,9 +143,12 @@ button.primary:hover { background: #226650; }
   .table-picker { --picker-control: 14px; --number-width: 24px; gap: 1px; padding: 2px; font-size: 9px; }
 }
 .editor-root { height: 100%; }
-.tiptap { min-height: 100%; outline: none !important; overflow-wrap: anywhere; padding: 13px 18px 18px; line-height: 1.6; }
+.tiptap { min-height: 100%; outline: none !important; overflow-wrap: anywhere; padding: 13px 18px 0; line-height: 1.6; }
 .tiptap > :first-child { margin-top: 0; }
-.tiptap > :last-child { margin-bottom: 0; }
+.tiptap > :last-child, .tiptap > :has(+ .empty-trailing-paragraph) { margin-bottom: 0; }
+.tiptap > .empty-trailing-paragraph:not(.has-caret), .tiptap:not(.ProseMirror-focused) > .empty-trailing-paragraph {
+  height: 0; margin: 0; overflow: hidden;
+}
 .tiptap p { margin: 0 0 .64em; }
 .tiptap h1, .tiptap h2, .tiptap h3, .tiptap h4, .tiptap h5, .tiptap h6 {
   margin: .6em 0 .25em; font-weight: 675; line-height: 1.38;
@@ -195,7 +198,7 @@ button.primary:hover { background: #226650; }
   outline: 2px solid color-mix(in srgb, var(--note-ink) 60%, transparent); outline-offset: -1px;
 }
 .source-editor {
-  border: 0; border-radius: 0; background: transparent; width: 100%; height: 100%;
+  display: block; border: 0; border-radius: 0; background: transparent; width: 100%; height: 100%;
   outline: none !important; resize: none; padding: 11px 13px; font-size: .94em;
 }
 .note .resize-edge { position: absolute; z-index: 3; touch-action: none; }

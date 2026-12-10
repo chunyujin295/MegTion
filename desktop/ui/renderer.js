@@ -4,7 +4,7 @@ import { TableKit } from '@tiptap/extension-table';
 import { TaskList } from '@tiptap/extension-list';
 import Image from '@tiptap/extension-image';
 import { Markdown } from '@tiptap/markdown';
-import { MarkdownTableInput, MarkdownTaskItem, pasteMarkdown } from './markdown.js';
+import { MarkdownTableInput, MarkdownTaskItem, pasteMarkdown, trailingParagraphDecorations } from './markdown.js';
 import { editTableCell, removeTable, resizeTable, tableAtContext } from './table-editing.js';
 
 const root = document.getElementById('app');
@@ -224,7 +224,8 @@ function noteUi(model) {
     element: content, extensions, content: note.body, contentType: 'markdown',
     editorProps: {
       attributes: { 'aria-label': '便签正文', role: 'textbox', 'aria-multiline': 'true', spellcheck: 'false' },
-      handlePaste: (_, event) => pasteMarkdown(editor, event)
+      handlePaste: (_, event) => pasteMarkdown(editor, event),
+      decorations: trailingParagraphDecorations
     },
     onUpdate: () => scheduleSave()
   });
@@ -543,7 +544,11 @@ function inspectorUi(model) {
   const options = element('div', 'inspector-content');
   options.append(appearanceControls(model.note.appearance, patch => action('style', patch)));
   const footer = element('div', 'inspector-actions');
+  const add = button('新增便签', () => action('new'), { glyph: 'plus' });
+  add.title = '新增便签（Ctrl+N）';
+  add.setAttribute('aria-keyshortcuts', 'Control+N');
   footer.append(
+    add,
     button('导出 Markdown…', () => action('export'), { glyph: 'file-down' }),
     button('从桌面隐藏', () => action('hide'), { glyph: 'eye-off' }),
     button('移到回收站', () => action('trash'), { glyph: 'trash-2' })
@@ -793,6 +798,12 @@ async function initialize() {
   if (model.kind === 'note') noteUi(model);
   else if (model.kind === 'appearance') inspectorUi(model);
   else panelUi(model);
+  document.addEventListener('keydown', event => {
+    if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing || event.key.toLowerCase() !== 'n') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) action('new');
+  }, true);
   await api.send('ready');
 }
 

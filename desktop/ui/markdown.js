@@ -3,6 +3,7 @@ import { TaskItem } from '@tiptap/extension-list';
 import { createTable } from '@tiptap/extension-table';
 import { Fragment } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 
 const taskMarker = /^(?:[-+*][ \t]+)?\[([ xX]?)\][ \t\n]$/;
 
@@ -107,4 +108,13 @@ export function pasteMarkdown(editor, event) {
   const formatted = doc.content?.some(block => block.type !== 'paragraph' ||
     block.content?.some(inline => inline.type !== 'text' || inline.marks?.length));
   return formatted ? editor.commands.insertContent(doc) : false;
+}
+
+export function trailingParagraphDecorations({ doc, selection, schema }) {
+  const last = doc.lastChild;
+  if (last?.type !== schema.nodes.paragraph || last.content.size) return null;
+  const end = doc.content.size;
+  const start = end - last.nodeSize;
+  const className = selection.$head.pos === start + 1 ? 'empty-trailing-paragraph has-caret' : 'empty-trailing-paragraph';
+  return DecorationSet.create(doc, [Decoration.node(start, end, { class: className })]);
 }

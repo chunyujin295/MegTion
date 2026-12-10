@@ -140,6 +140,10 @@ fn root(window: HWND) -> HWND {
     if parent.is_null() { window } else { parent }
 }
 
+pub(crate) fn foreground_window() -> HWND {
+    root(unsafe { GetForegroundWindow() })
+}
+
 fn shell() -> HWND {
     unsafe { GetShellWindow() }
 }

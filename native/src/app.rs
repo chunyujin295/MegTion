@@ -288,9 +288,16 @@ impl App {
         match event {
             Event::Desktop => self.restack(),
             Event::Tray => self.open_panel(target, "library")?,
-            Event::New => self.new_note(target)?,
+            Event::New => {
+                let active = platform::foreground_window();
+                let anchor = self.views.values().find_map(|view| match view.role {
+                    Role::Note(id) | Role::Appearance(id) if platform::hwnd(&view.window) == active => Some(id),
+                    _ => None,
+                });
+                self.new_note(target, anchor)?;
+            }
             Event::Menu(menu) => match menu.as_str() {
-                "new" => self.new_note(target)?,
+                "new" => self.new_note(target, None)?,
                 "library" => self.open_panel(target, "library")?,
                 "settings" => self.open_panel(target, "settings")?,
                 "import" => { self.import_markdown(target)?; }
@@ -381,6 +388,7 @@ impl App {
                 },
                 "fold" => self.toggle_fold(id)?,
                 "appearance" => self.open_inspector(target, id)?,
+                "new" => self.new_note(target, Some(id))?,
                 "paste" => return Ok(json!(platform::clipboard_text(platform::hwnd(&self.views[&key].window)))),
                 "drag" => self.drag_call(key, id, &values),
                 _ => {}
@@ -401,12 +409,13 @@ impl App {
                 "hide" => self.hide_note(id, false),
                 "trash" => self.hide_note(id, true),
                 "export" => self.export_markdown(id)?,
+                "new" => self.new_note(target, Some(id))?,
                 _ => {}
             },
             Role::Panel => {
                 let selected = values["id"].as_str().and_then(|id| Uuid::parse_str(id).ok());
                 match action {
-                    "new" => self.new_note(target)?,
+                    "new" => self.new_note(target, None)?,
                     "import" => { self.import_markdown(target)?; }
                     "export" => if let Some(id) = selected { self.export_markdown(id)?; },
                     "locate" => if let Some(id) = selected { self.locate(target, id)?; },
@@ -446,8 +455,11 @@ impl App {
         Ok(Value::Null)
     }
 
-    fn new_note(&mut self, target: &EventLoopWindowTarget<Event>) -> Result<()> {
-        let id = self.store.add(String::new(), String::new(), default_bounds(self.order.len()));
+    fn new_note(&mut self, target: &EventLoopWindowTarget<Event>, anchor: Option<Uuid>) -> Result<()> {
+        let anchor = anchor.and_then(|id| self.note_window(id))
+            .map(|key| platform::rect(platform::hwnd(&self.views[&key].window)));
+        self.close_inspector();
+        let id = self.store.add(String::new(), String::new(), new_note_bounds(anchor));
         self.pending_focus = Some(id);
         self.locate(target, id)?;
         self.refresh_panel();
@@ -731,8 +743,12 @@ fn from_rect(rect: RECT) -> Bounds {
     Bounds { x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top }
 }
 
-fn fit(mut bounds: Bounds) -> Bounds {
+fn fit(bounds: Bounds) -> Bounds {
     let area = platform::work_area(POINT { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 });
+    fit_to_area(bounds, area)
+}
+
+fn fit_to_area(mut bounds: Bounds, area: RECT) -> Bounds {
     bounds.width = bounds.width.clamp(184, (area.right - area.left).max(184));
     bounds.height = bounds.height.clamp(104, (area.bottom - area.top).max(104));
     bounds.x = bounds.x.clamp(area.left, (area.right - bounds.width).max(area.left));
@@ -740,13 +756,34 @@ fn fit(mut bounds: Bounds) -> Bounds {
     bounds
 }
 
+fn default_note_size(dpi: f64) -> (i32, i32) {
+    ((298.0 * dpi).round() as i32, (266.0 * dpi).round() as i32)
+}
+
+fn new_note_bounds(anchor: Option<RECT>) -> Bounds {
+    let point = anchor.map_or_else(platform::cursor, |rect| POINT {
+        x: rect.left + (rect.right - rect.left) / 2,
+        y: rect.top + (rect.bottom - rect.top) / 2,
+    });
+    let work = platform::work_area(point);
+    let dpi = platform::monitor_scale(point);
+    let (width, height) = default_note_size(dpi);
+    let offset = (22.0 * dpi).round() as i32;
+    let (x, y) = anchor.map_or((work.left, work.top), |rect| {
+        let shift = |origin, size, end| if origin + offset + size <= end { origin + offset } else { origin - offset };
+        (shift(rect.left, width, work.right), shift(rect.top, height, work.bottom))
+    });
+    fit_to_area(Bounds { x, y, width, height }, work)
+}
+
 fn default_bounds(placed: usize) -> Bounds {
     let point = platform::cursor();
     let work = platform::work_area(point);
     let dpi = platform::monitor_scale(point);
+    let (width, height) = default_note_size(dpi);
     let distance = ((placed % 8) as f64 * 22.0 * dpi) as i32;
-    fit(Bounds { x: work.left + (45.0 * dpi) as i32 + distance, y: work.top + (47.0 * dpi) as i32 + distance,
-        width: (298.0 * dpi).round() as i32, height: (266.0 * dpi).round() as i32 })
+    fit_to_area(Bounds { x: work.left + (45.0 * dpi) as i32 + distance,
+        y: work.top + (47.0 * dpi) as i32 + distance, width, height }, work)
 }
 
 fn read_markdown(path: &Path) -> Result<String> {
