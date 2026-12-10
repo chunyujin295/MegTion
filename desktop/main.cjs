@@ -71,6 +71,11 @@ function updateNoteFont() {
   for (const { window, ready } of notes.values()) if (ready) update(window, updateFont);
 }
 
+function updateTheme() {
+  const theme = store.preferences.theme;
+  for (const { window, ready } of senders.values()) if (ready) update(window, { theme });
+}
+
 function getStartup() {
   return app.isPackaged && app.getLoginItemSettings().openAtLogin;
 }
@@ -420,6 +425,7 @@ async function importOld(owner) {
     const count = loadOld(picked.filePaths[0]);
     save();
     updateNoteFont();
+    updateTheme();
     refreshPanel();
     refreshTray();
     queueReconcile();
@@ -440,8 +446,8 @@ function allowContext(event) {
 
 ipcMain.handle('magtion:init', event => {
   const context = allowContext(event);
-  if (context.kind === 'note') return { kind: 'note', note: context.note, wallpaper: wallpaperInfo(context), noteFont: store.preferences.noteFont };
-  if (context.kind === 'appearance') return { kind: 'appearance', note: context.note };
+  if (context.kind === 'note') return { kind: 'note', note: context.note, wallpaper: wallpaperInfo(context), noteFont: store.preferences.noteFont, theme: store.preferences.theme };
+  if (context.kind === 'appearance') return { kind: 'appearance', note: context.note, theme: store.preferences.theme };
   return { kind: 'panel', view: context.view, library: library(), preferences: store.preferences,
     startup: getStartup(), startupAvailable: app.isPackaged, dataDir, activeHotkey: hotkey, fontFamilies: native.fontFamilies() };
 });
@@ -451,6 +457,7 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
   const { kind, window, note } = context;
   if (action === 'ready') {
     context.ready = true;
+    update(window, { theme: store.preferences.theme });
     if (kind === 'note') {
       update(window, { noteFont: store.preferences.noteFont });
       queueReconcile();
@@ -498,6 +505,10 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
     if (typeof values?.noteFont === 'string' && values.noteFont.trim() !== store.preferences.noteFont) {
       store.preferences.noteFont = values.noteFont.trim();
       updateNoteFont();
+    }
+    if (['light', 'dark', 'system'].includes(values?.theme) && values.theme !== store.preferences.theme) {
+      store.preferences.theme = values.theme;
+      updateTheme();
     }
     save();
   }

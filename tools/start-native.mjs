@@ -6,7 +6,7 @@ const env = { ...process.env, PATH: rustBin + ';' + process.env.PATH };
 for (const [command, args] of [
   [process.execPath, ['tools/build.mjs']],
   ['cargo.exe', ['run', '--manifest-path', 'native/Cargo.toml', '--release', '--locked', '--',
-    '--data-dir', resolve('data'), '--open-library']]
+    '--default-data-dir', resolve('data'), '--open-library']]
 ]) {
   const result = spawnSync(command, args, { env, stdio: 'inherit' });
   if (result.status !== 0) {

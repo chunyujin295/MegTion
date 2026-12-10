@@ -157,6 +157,7 @@ def write_fixture(directory):
     (directory / "notes" / f"{note_id.hex}.md").write_text(sample, encoding="utf-8")
     (directory / "state.json").write_text(json.dumps({
         "version": 3,
+        "preferences": {"theme": "light"},
         "notes": [{
             "id": str(uuid.uuid4()),
             "title": "Smoke backdrop",

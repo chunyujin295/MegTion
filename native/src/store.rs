@@ -87,17 +87,27 @@ impl Note {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preferences {
     pub appearance: Appearance,
     pub note_font: String,
+    pub theme: ThemeMode,
     pub snap: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { appearance: Appearance::default(), note_font: String::new(), snap: true }
+        Self { appearance: Appearance::default(), note_font: String::new(), theme: ThemeMode::System, snap: true }
     }
 }
 
@@ -105,6 +115,7 @@ struct Batch {
     metadata: Vec<u8>,
     bodies: Vec<(Uuid, String)>,
     removed: HashSet<Uuid>,
+    acknowledgement: Option<Sender<Result<(), String>>>,
 }
 
 pub(crate) struct Store {
@@ -129,14 +140,18 @@ impl Store {
             let mut removed = HashSet::new();
             for batch in receiver {
                 removed.extend(batch.removed.iter().copied());
-                if let Err(error) = write_batch(&target, &batch, &removed) {
+                let mut result = write_batch(&target, &batch, &removed);
+                if let Err(error) = &result {
                     let _ = fs::write(target.join("save-error.log"), format!("{error:#}"));
                     // Retry the same version before the next batch, for transient sharing violations.
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    if write_batch(&target, &batch, &removed).is_err() { continue; }
-                    let _ = fs::remove_file(target.join("save-error.log"));
+                    result = write_batch(&target, &batch, &removed);
+                    if result.is_ok() { let _ = fs::remove_file(target.join("save-error.log")); }
                 }
-                removed.clear();
+                if result.is_ok() { removed.clear(); }
+                if let Some(acknowledgement) = batch.acknowledgement {
+                    let _ = acknowledgement.send(result.map_err(|error| format!("{error:#}")));
+                }
             }
         })?;
         let mut store = Self {
@@ -204,6 +219,14 @@ impl Store {
 
     pub fn flush(&mut self) -> Result<()> {
         if !self.dirty { return Ok(()); }
+        self.queue_snapshot(false)
+    }
+
+    pub fn sync(&mut self) -> Result<()> {
+        self.queue_snapshot(true)
+    }
+
+    fn queue_snapshot(&mut self, sync: bool) -> Result<()> {
         let notes = self.notes.iter().map(|note| {
             serde_json::json!({
                 "id": note.id.to_string(), "title": note.title, "bounds": note.bounds, "appearance": note.appearance,
@@ -213,14 +236,71 @@ impl Store {
         let metadata = serde_json::to_vec_pretty(&serde_json::json!({
             "version": 3, "notes": notes, "preferences": self.preferences, "previousSource": self.previous_source,
         }))?;
-        let bodies = self.notes.iter().filter(|note| self.bodies.contains(&note.id))
+        let bodies = self.notes.iter().filter(|note| sync || self.bodies.contains(&note.id))
             .map(|note| (note.id, note.body.clone())).collect();
-        let batch = Batch { metadata, bodies, removed: self.removed.clone() };
+        let (acknowledgement, completion) = if sync {
+            let (sender, receiver) = mpsc::channel();
+            (Some(sender), Some(receiver))
+        } else { (None, None) };
+        let batch = Batch { metadata, bodies, removed: self.removed.clone(), acknowledgement };
         self.writer.as_ref().context("存储已经关闭")?.send(batch).map_err(|_| anyhow::anyhow!("存储线程已关闭"))?;
+        if let Some(completion) = completion {
+            completion.recv().context("存储线程已关闭")?.map_err(anyhow::Error::msg).context("无法保存当前目录的便签。")?;
+        }
         self.bodies.clear();
         self.removed.clear();
         self.dirty = false;
         Ok(())
+    }
+
+    pub fn has_library(directory: &Path) -> Result<bool> {
+        if directory.join("state.json").try_exists()? || directory.join("state.json.bak").try_exists()? {
+            let state = read_state(directory).context("目标目录的便签数据无法读取。")?;
+            if !state["notes"].is_array() { bail!("目标目录没有可识别的便签状态文件。"); }
+            return Ok(true);
+        }
+        let notes = directory.join("notes");
+        if !notes.try_exists()? { return Ok(false); }
+        for entry in fs::read_dir(notes)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "md") &&
+                path.file_stem().and_then(|name| name.to_str()).is_some_and(|name| Uuid::parse_str(name).is_ok()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn copy_to(&self, destination: &Path) -> Result<()> {
+        fs::create_dir_all(destination.join("notes"))?;
+        let mut files = Vec::new();
+        for note in &self.notes {
+            let path = PathBuf::from("notes").join(format!("{}.md", note.id.simple()));
+            files.push(path.with_extension("md.bak"));
+            files.push(path);
+        }
+        files.push(PathBuf::from("state.json.bak"));
+        files.push(PathBuf::from("state.json"));
+        let mut created = Vec::new();
+        let result = (|| -> Result<()> {
+            for file in files {
+                let source = self.directory.join(&file);
+                let mut input = match fs::File::open(&source) {
+                    Ok(input) => input,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && file.extension().is_some_and(|ext| ext == "bak") => continue,
+                    Err(error) => return Err(error).with_context(|| format!("无法读取 {}", source.display())),
+                };
+                let target = destination.join(file);
+                let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&target)
+                    .with_context(|| format!("无法创建 {}", target.display()))?;
+                created.push(target);
+                std::io::copy(&mut input, &mut output)?;
+                output.sync_all()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() { for file in created { let _ = fs::remove_file(file); } }
+        result.context("便签迁移失败。")
     }
 
     pub fn finish(&mut self) {
@@ -261,6 +341,7 @@ fn preferences(source: &Value) -> Preferences {
     let mut preferences = Preferences::default();
     preferences.appearance.apply(source["preferences"].get("appearance").unwrap_or(&source["defaults"]));
     preferences.note_font = source["preferences"]["noteFont"].as_str().unwrap_or_default().trim().to_owned();
+    preferences.theme = serde_json::from_value(source["preferences"]["theme"].clone()).unwrap_or_default();
     preferences.snap = source["preferences"].get("snap").or_else(|| source.get("snap"))
         .and_then(Value::as_bool).unwrap_or(true);
     preferences
@@ -302,7 +383,10 @@ fn write_batch(directory: &Path, batch: &Batch, removed: &HashSet<Uuid>) -> Resu
     }
     for (id, body) in &batch.bodies {
         let path = directory.join("notes").join(format!("{}.md", id.simple()));
-        if let Ok(previous) = fs::read(&path) { atomic(&path.with_extension("md.bak"), &previous)?; }
+        if let Ok(previous) = fs::read(&path) {
+            if previous == body.as_bytes() { continue; }
+            atomic(&path.with_extension("md.bak"), &previous)?;
+        }
         atomic(&path, body.as_bytes())?;
     }
     if let Some(mut previous) = read_state(directory) {
@@ -315,7 +399,7 @@ fn write_batch(directory: &Path, batch: &Batch, removed: &HashSet<Uuid>) -> Resu
     atomic(&directory.join("state.json"), &batch.metadata)
 }
 
-fn atomic(file: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn atomic(file: &Path, contents: &[u8]) -> Result<()> {
     let name = file.file_name().context("无效的文件名")?.to_string_lossy();
     let temporary = file.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     {

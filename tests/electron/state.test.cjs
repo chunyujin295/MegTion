@@ -32,6 +32,7 @@ test('copies the v0.1 library, preserving exact Markdown, styles, bounds and rec
   assert.equal(v2.preferences.appearance.textScale, 130);
   assert.equal(Object.hasOwn(v2.preferences.appearance, 'paper'), false);
   assert.equal(v2.preferences.noteFont, '');
+  assert.equal(v2.preferences.theme, 'system');
   const imported = v2.notes.get(id);
   assert.equal(imported.body, raw);
   assert.deepEqual(imported.bounds, { x: 70, y: 100, width: 400, height: 400 });
@@ -49,12 +50,14 @@ test('copies the v0.1 library, preserving exact Markdown, styles, bounds and rec
   imported.body = raw + '\n第二版';
   imported.archived = false;
   v2.preferences.noteFont = 'Microsoft YaHei UI';
+  v2.preferences.theme = 'dark';
   v2.mark(imported);
   await Promise.all([writing, v2.flush()]);
   const stateAfter = new Store(destination);
   assert.equal(stateAfter.notes.get(id).body, imported.body);
   assert.equal(stateAfter.notes.get(id).archived, false);
   assert.equal(stateAfter.preferences.noteFont, 'Microsoft YaHei UI');
+  assert.equal(stateAfter.preferences.theme, 'dark');
   assert.equal(fs.readFileSync(mdFile, 'utf8'), raw);
 });
 

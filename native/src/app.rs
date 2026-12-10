@@ -1,13 +1,13 @@
-use crate::{frost::{CompositorContext, FrostBackdrop}, platform, store::{Bounds, Store}};
+use crate::{data_location::{lock_directory, DataLocation}, frost::{CompositorContext, FrostBackdrop}, platform, store::{Bounds, Store, ThemeMode}};
 use anyhow::{Context, Result};
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
-    os::windows::{fs::OpenOptionsExt, process::CommandExt},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -87,6 +87,14 @@ struct Drag {
     min_height: i32,
 }
 
+struct DataSwitch {
+    id: Uuid,
+    directory: PathBuf,
+    use_default: bool,
+    waiting: HashSet<WindowId>,
+    deadline: Instant,
+}
+
 pub(crate) struct App {
     // The WebView controllers are dropped before their windows and shared profile.
     views: HashMap<WindowId, View>,
@@ -95,6 +103,9 @@ pub(crate) struct App {
     inspector: Option<WindowId>,
     view: &'static str,
     store: Store,
+    data_location: DataLocation,
+    default_data_location: bool,
+    data_switch: Option<DataSwitch>,
     _lock: fs::File,
     _tray: TrayIcon,
     window_icon: WindowIcon,
@@ -117,18 +128,17 @@ impl App {
     pub fn new(
         base: &Path,
         directory: PathBuf,
+        data_location: DataLocation,
         proxy: EventLoopProxy<Event>,
         hotkey: bool,
-        migrate: bool,
+        default_data_location: bool,
     ) -> Result<Self> {
-        fs::create_dir_all(&directory)?;
-        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0)
-            .open(directory.join("magtion.lock")).context("此目录中的 MagTion 已在运行，或数据目录不可写。")?;
+        let lock = lock_directory(&directory)?;
         let context = WebContext::new(Some(directory.join("runtime-v3")));
         let mut store = Store::open(directory.clone())?;
-        if store.first_run && store.notes.is_empty() && migrate {
+        if store.first_run && store.notes.is_empty() && default_data_location {
             let parent = base.parent().unwrap_or(base);
-            for name in ["MagTion-0.3.0-win-x64", "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64"] {
+            for name in ["MagTion-0.4.0-win-x64", "MagTion-0.3.0-win-x64", "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64"] {
                 let source = parent.join(name).join("data");
                 if source.join("state.json").exists() && store.import_library(&source).is_ok() { break; }
             }
@@ -157,7 +167,7 @@ impl App {
         let now = Instant::now();
         Ok(Self {
             views: HashMap::new(), order: vec![], panel: None, inspector: None, view: "library",
-            store, _lock: lock, _tray: tray, window_icon, taskbar_icon, toggle_item, hotkey, startup: startup_enabled(),
+            store, data_location, default_data_location, data_switch: None, _lock: lock, _tray: tray, window_icon, taskbar_icon, toggle_item, hotkey, startup: startup_enabled(),
             hidden: false, save_by: None, restack_by: now, pending_focus: None, drag: None,
             dragging_at: now, proxy, context, compositor: None,
         })
@@ -276,6 +286,7 @@ impl App {
     }
 
     pub fn close(&mut self, id: WindowId) {
+        if self.data_switch.is_some() { return; }
         let Some(view) = self.views.get(&id) else { return; };
         match view.role {
             Role::Panel => view.window.set_visible(false),
@@ -285,6 +296,7 @@ impl App {
     }
 
     pub fn event(&mut self, target: &EventLoopWindowTarget<Event>, event: Event) -> Result<bool> {
+        if self.data_switch.is_some() && !matches!(&event, Event::Desktop | Event::Web(..)) { return Ok(false); }
         match event {
             Event::Desktop => self.restack(),
             Event::Tray => self.open_panel(target, "library")?,
@@ -339,18 +351,25 @@ impl App {
     ) -> Result<Value> {
         if action == "init" {
             return Ok(match role {
-                Role::Note(id) => json!({ "kind": "note", "note": self.store.get(id), "noteFont": self.store.preferences.note_font }),
-                Role::Appearance(id) => json!({ "kind": "appearance", "note": self.store.get(id) }),
+                Role::Note(id) => json!({ "kind": "note", "note": self.store.get(id), "noteFont": self.store.preferences.note_font, "theme": self.store.preferences.theme }),
+                Role::Appearance(id) => json!({ "kind": "appearance", "note": self.store.get(id), "theme": self.store.preferences.theme }),
                 Role::Panel => json!({
                     "kind": "panel", "view": self.view, "library": self.library(), "preferences": self.store.preferences,
                     "startup": self.startup, "startupAvailable": true, "dataDir": self.store.directory,
+                    "canChangeDataDir": true, "defaultDataDir": self.default_data_location,
+                    "dataSwitching": self.data_switch.is_some(),
                     "activeHotkey": self.hotkey, "fontFamilies": platform::font_families(),
                 }),
             });
         }
         if action == "ready" {
             self.views.get_mut(&key).unwrap().ready = true;
+            self.views[&key].update(json!({ "theme": self.store.preferences.theme }));
             if let Role::Note(id) = role {
+                if let Some(change) = &mut self.data_switch {
+                    change.waiting.insert(key);
+                    self.views[&key].update(json!({ "prepareDataSwitch": change.id }));
+                }
                 self.views[&key].update(json!({ "noteFont": self.store.preferences.note_font }));
                 if let Err(error) = self.sync_frost(target, id) { eprintln!("实时磨砂：{error:#}"); }
                 self.restack();
@@ -364,6 +383,16 @@ impl App {
             }
             return Ok(Value::Null);
         }
+        if action == "data-switch-ready" {
+            if let Some(change) = &mut self.data_switch {
+                if values.as_str().and_then(|id| Uuid::parse_str(id).ok()) == Some(change.id) &&
+                    change.waiting.remove(&key) && change.waiting.is_empty() {
+                    self.finish_data_switch(target);
+                }
+            }
+            return Ok(Value::Null);
+        }
+        if self.data_switch.is_some() && !matches!(action, "title" | "body") { return Ok(Value::Null); }
         if action == "close" { self.close(key); return Ok(Value::Null); }
         if action == "open-link" {
             if let Some(link) = values.as_str() { platform::open_link(link); }
@@ -434,6 +463,12 @@ impl App {
                             self.store.preferences.note_font = font.to_owned();
                             self.update_note_font();
                         }
+                        if let Ok(theme) = serde_json::from_value::<ThemeMode>(values["theme"].clone()) {
+                            if self.store.preferences.theme != theme {
+                                self.store.preferences.theme = theme;
+                                self.update_theme();
+                            }
+                        }
                         self.changed(None);
                     }
                     "startup" => if let Some(startup) = values.as_bool() {
@@ -441,10 +476,16 @@ impl App {
                         self.startup = startup;
                     },
                     "open-data" => platform::shell_open(&self.store.directory.to_string_lossy()),
+                    "change-data-dir" => if let Some(path) = rfd::FileDialog::new()
+                        .set_title("选择便签数据目录").set_directory(&self.store.directory).pick_folder() {
+                        self.begin_data_switch(target, path, false);
+                    },
+                    "reset-data-dir" => self.begin_data_switch(target, self.data_location.default.clone(), true),
                     "import-old" => if let Some(path) = rfd::FileDialog::new().set_title("选择旧版程序的 data 目录").pick_folder() {
                         let count = self.store.import_library(&path)?;
                         self.open_notes(target)?;
                         self.update_note_font();
+                        self.update_theme();
                         self.changed(None);
                         self.refresh_panel();
                         return Ok(json!({ "message": format!("已导入 {count} 张便签") }));
@@ -671,9 +712,84 @@ impl App {
         }
     }
 
+    fn report_data_switch(&self, message: String) {
+        if let Some(view) = self.panel.and_then(|key| self.views.get(&key)) {
+            view.update(json!({ "library": self.library(), "preferences": self.store.preferences,
+                "dataDir": self.store.directory, "defaultDataDir": self.default_data_location,
+                "dataSwitching": self.data_switch.is_some(), "dataMessage": message
+            }));
+        }
+    }
+
+    fn begin_data_switch(&mut self, target: &EventLoopWindowTarget<Event>, directory: PathBuf, use_default: bool) {
+        if same_directory(&directory, &self.store.directory) {
+            let result = self.data_location.save((!use_default).then_some(directory.as_path()));
+            if result.is_ok() { self.default_data_location = use_default; }
+            self.report_data_switch(match result {
+                Ok(()) => "已使用此便签目录。".into(),
+                Err(error) => format!("{error:#}"),
+            });
+            return;
+        }
+        let id = Uuid::new_v4();
+        let waiting: HashSet<_> = self.views.iter().filter_map(|(&key, view)|
+            (view.ready && matches!(view.role, Role::Note(_))).then_some(key)).collect();
+        let empty = waiting.is_empty();
+        for &key in &waiting { self.views[&key].update(json!({ "prepareDataSwitch": id })); }
+        self.data_switch = Some(DataSwitch { id, directory, use_default, waiting, deadline: Instant::now() + Duration::from_secs(8) });
+        if empty { self.finish_data_switch(target); }
+        else { self.report_data_switch("正在保存便签…".into()); }
+    }
+
+    fn finish_data_switch(&mut self, target: &EventLoopWindowTarget<Event>) {
+        let Some(change) = self.data_switch.take() else { return; };
+        let result = self.switch_store(target, change.directory, change.use_default);
+        if result.is_err() { self.resume_editing(); }
+        self.report_data_switch(match result {
+            Ok(true) => "已切换到已有便签目录。".into(),
+            Ok(false) => "便签与回收站已迁移到新目录。".into(),
+            Err(error) => format!("{error:#}"),
+        });
+    }
+
+    fn switch_store(&mut self, target: &EventLoopWindowTarget<Event>, directory: PathBuf, use_default: bool) -> Result<bool> {
+        let lock = lock_directory(&directory)?;
+        let existing = Store::has_library(&directory)?;
+        self.finish_drag();
+        self.store.sync()?;
+        if !existing { self.store.copy_to(&directory)?; }
+        let store = Store::open(directory.clone()).context("无法打开选定的便签目录。")?;
+        self.data_location.save((!use_default).then_some(directory.as_path()))?;
+
+        self.close_inspector();
+        self.views.retain(|_, view| view.role == Role::Panel);
+        self.order.clear();
+        self.pending_focus = None;
+        self.save_by = None;
+        self.store = store;
+        self._lock = lock;
+        self.default_data_location = use_default;
+        self.open_notes(target).context("已切换目录，但部分桌面便签无法打开。")?;
+        self.restack();
+        Ok(existing)
+    }
+
+    fn resume_editing(&self) {
+        for view in self.views.values().filter(|view| matches!(view.role, Role::Note(_))) {
+            view.update(json!({ "resumeAfterDataSwitch": true }));
+        }
+    }
+
     fn update_note_font(&self) {
         let update = json!({ "noteFont": self.store.preferences.note_font });
         for view in self.views.values().filter(|view| view.ready && matches!(view.role, Role::Note(_))) {
+            view.update(update.clone());
+        }
+    }
+
+    fn update_theme(&self) {
+        let update = json!({ "theme": self.store.preferences.theme });
+        for view in self.views.values().filter(|view| view.ready) {
             view.update(update.clone());
         }
     }
@@ -718,6 +834,11 @@ impl App {
 
     pub fn tick(&mut self) -> Instant {
         let now = Instant::now();
+        if self.data_switch.as_ref().is_some_and(|change| change.deadline <= now) {
+            self.data_switch = None;
+            self.resume_editing();
+            self.report_data_switch("有便签尚未完成保存，请重试切换目录。".into());
+        }
         if self.save_by.is_some_and(|when| when <= now) {
             if let Err(error) = self.store.flush() { eprintln!("{error:#}"); }
             self.save_by = None;
@@ -727,7 +848,7 @@ impl App {
             self.move_drag();
             if !platform::primary_held() { self.finish_drag(); }
         }
-        [Some(self.restack_by), self.save_by, self.drag.as_ref().map(|_| self.dragging_at)]
+        [Some(self.restack_by), self.save_by, self.drag.as_ref().map(|_| self.dragging_at), self.data_switch.as_ref().map(|change| change.deadline)]
             .into_iter().flatten().min().unwrap_or(now + Duration::from_secs(1))
     }
 
@@ -735,6 +856,10 @@ impl App {
         self.finish_drag();
         self.store.finish();
     }
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right || left.canonicalize().is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
 }
 
 fn collapsed_height(window: HWND, scale: i32) -> i32 {

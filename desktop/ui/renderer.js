@@ -9,6 +9,20 @@ import { editTableCell, removeTable, resizeTable, tableAtContext } from './table
 
 const root = document.getElementById('app');
 const api = window.magtion;
+const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+const themeOptions = [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']];
+let themeMode = 'system';
+
+function applyTheme() {
+  document.documentElement.dataset.theme = themeMode === 'system' ? (systemTheme.matches ? 'dark' : 'light') : themeMode;
+}
+
+function setTheme(value) {
+  themeMode = themeOptions.some(([mode]) => mode === value) ? value : 'system';
+  applyTheme();
+}
+
+systemTheme.addEventListener('change', applyTheme);
 const palette = [
   ['杏黄', '#FFEDBB'], ['薄荷', '#CFECD9'], ['浅紫', '#E9DDF6'],
   ['珊瑚', '#FADBD6'], ['天空', '#D9E9F8'], ['雾灰', '#E5EBE7']
@@ -158,6 +172,7 @@ function noteUi(model) {
   let note = model.note;
   let visual = model.wallpaper;
   let sourceMode = false;
+  let preparingDataSwitch = false;
   let editedSource = false;
   let lastSent = note.body;
   let saveTimer;
@@ -484,12 +499,13 @@ function noteUi(model) {
     const brightness = (channels[0] * .21 + channels[1] * .72 + channels[2] * .07) * alpha + (1 - alpha) * 42;
     card.style.setProperty('--note-tint', current.color);
     card.style.setProperty('--note-opacity', String(alpha));
-    card.style.setProperty('--note-ink', brightness < 116 ? '#fffdf4' : '#243029');
+    card.style.setProperty('--note-light-ink', brightness < 116 ? '#fffdf4' : '#243029');
     card.style.setProperty('--text-scale', String(current.textScale / 100));
     card.classList.toggle('low-opacity', current.opacity < 30);
+    card.classList.toggle('translucent', current.opacity < 70);
     card.classList.toggle('frosted', current.frosted && current.opacity < 100);
     card.classList.toggle('folded', note.folded);
-    title.readOnly = note.folded;
+    title.readOnly = note.folded || preparingDataSwitch;
     title.tabIndex = note.folded ? -1 : 0;
     emojiButton.hidden = note.folded;
     body.hidden = note.folded;
@@ -510,6 +526,20 @@ function noteUi(model) {
   }
 
   api.watch(update => {
+    if (update.prepareDataSwitch) {
+      flush();
+      preparingDataSwitch = true;
+      title.readOnly = true;
+      source.readOnly = true;
+      editor.setEditable(false, false);
+      action('data-switch-ready', update.prepareDataSwitch);
+      return;
+    }
+    if (update.resumeAfterDataSwitch) {
+      preparingDataSwitch = false;
+      source.readOnly = false;
+      editor.setEditable(true, false);
+    }
     if (update.trashRequested) {
       flush();
       action('trash');
@@ -725,6 +755,21 @@ function panelUi(initial) {
     general.append(toggle('拖动时吸附到网格', model.preferences.snap, checked => {
       model.preferences.snap = checked; action('preferences', { snap: checked });
     }));
+    const themeLabel = element('label', 'theme-setting');
+    const theme = element('select');
+    for (const [mode, label] of themeOptions) {
+      const option = element('option', '', label);
+      option.value = mode;
+      theme.append(option);
+    }
+    theme.value = model.preferences.theme ?? 'system';
+    theme.addEventListener('change', () => {
+      model.preferences.theme = theme.value;
+      setTheme(theme.value);
+      action('preferences', { theme: theme.value });
+    });
+    themeLabel.append(element('span', '', '主题'), theme);
+    general.append(themeLabel);
     const fontLabel = element('label', 'font-setting');
     const font = element('select');
     const selectedFont = model.preferences.noteFont ?? '';
@@ -760,6 +805,16 @@ function panelUi(initial) {
     const data = element('section', 'settings-section');
     const dataLayout = element('div', 'settings-data');
     const actions = element('div', 'data-actions');
+    if (model.canChangeDataDir) {
+      const change = button('更改数据目录…', () => action('change-data-dir'));
+      change.disabled = model.dataSwitching;
+      actions.append(change);
+      if (!model.defaultDataDir) {
+        const reset = button('使用默认目录', () => action('reset-data-dir'));
+        reset.disabled = model.dataSwitching;
+        actions.append(reset);
+      }
+    }
     actions.append(
       button('打开数据目录', () => action('open-data')),
       button('导入旧版数据…', async () => {
@@ -769,6 +824,7 @@ function panelUi(initial) {
     );
     dataLayout.append(element('p', 'data-path', model.dataDir), actions);
     data.append(element('h2', '', '本地数据'), dataLayout);
+    if (model.canChangeDataDir) data.append(element('p', 'supporting', '选择空目录会复制当前便签和回收站。选择已有便签的目录会直接打开。'));
     box.append(general, defaults, data);
     return box;
   }
@@ -783,8 +839,9 @@ function panelUi(initial) {
     const hasSearchFocus = document.activeElement?.type === 'search';
     const caret = hasSearchFocus ? document.activeElement.selectionStart : null;
     model = { ...model, ...update };
+    if (update.dataMessage !== undefined) status.textContent = update.dataMessage;
     if (update.view) view = update.view;
-    if (update.view || view === 'library') {
+    if (update.view || 'dataDir' in update || view === 'library') {
       render();
       if (hasSearchFocus && view === 'library') {
         const search = surface.querySelector('input[type="search"]');
@@ -799,6 +856,11 @@ function panelUi(initial) {
 
 async function initialize() {
   const model = await api.ready();
+  setTheme(model.theme ?? model.preferences?.theme);
+  api.watch(update => {
+    const theme = update.theme ?? update.preferences?.theme;
+    if (theme !== undefined) setTheme(theme);
+  });
   document.body.dataset.kind = model.kind;
   if (model.kind === 'note') noteUi(model);
   else if (model.kind === 'appearance') inspectorUi(model);

@@ -22,6 +22,7 @@ function preferencesFrom(state) {
   return {
     appearance: appearance(state.preferences?.appearance ?? state.defaults),
     noteFont: typeof state.preferences?.noteFont === 'string' ? state.preferences.noteFont.trim() : '',
+    theme: ['light', 'dark', 'system'].includes(state.preferences?.theme) ? state.preferences.theme : 'system',
     snap: (state.preferences?.snap ?? state.snap) !== false
   };
 }

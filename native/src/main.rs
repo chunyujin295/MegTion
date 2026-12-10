@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod data_location;
 mod frost;
 mod platform;
 mod store;
 
 use app::{App, Event};
+use data_location::DataLocation;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::{Code, HotKey, Modifiers}};
 use std::path::PathBuf;
 use tao::{event::{Event as TaoEvent, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}};
@@ -22,7 +24,18 @@ fn start() -> anyhow::Result<()> {
     let base = executable.parent().unwrap();
     let custom = std::env::args_os().skip(1).collect::<Vec<_>>();
     let override_dir = custom.windows(2).find(|args| args[0] == "--data-dir").map(|args| PathBuf::from(&args[1]));
-    let directory = override_dir.clone().unwrap_or_else(|| base.join("data"));
+    let default = custom.windows(2).find(|args| args[0] == "--default-data-dir").map(|args| PathBuf::from(&args[1]))
+        .unwrap_or_else(|| base.join("data"));
+    let location = DataLocation::new(default)?;
+    let saved = if override_dir.is_none() { location.selected() } else { Ok(None) };
+    let default_data_location = override_dir.is_none() && matches!(&saved, Ok(None));
+    let (directory, warning) = match (override_dir, saved) {
+        (Some(directory), _) => (directory, None),
+        (None, Ok(Some(directory))) if directory.is_dir() => (directory, None),
+        (None, Ok(Some(directory))) => (location.default.clone(), Some(format!("便签目录无法访问：{}。已打开默认目录，可以在设置中重新选择。", directory.display()))),
+        (None, Err(error)) => (location.default.clone(), Some(format!("{error} 已打开默认目录，可以在设置中重新选择。"))),
+        (None, Ok(None)) => (location.default.clone(), None),
+    };
     let event_loop = EventLoopBuilder::<Event>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let tray_proxy = proxy.clone();
@@ -43,10 +56,13 @@ fn start() -> anyhow::Result<()> {
     let registered = hotkey.as_ref().is_some_and(|manager| manager.register(HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN)).is_ok());
     let desktop_proxy = proxy.clone();
     let watcher = platform::Watcher::start(move || { let _ = desktop_proxy.send_event(Event::Desktop); });
-    let mut app = App::new(base, directory.clone(), proxy.clone(), registered, override_dir.is_none())?;
+    let mut app = App::new(base, directory.clone(), location, proxy.clone(), registered, default_data_location)?;
     let _ = proxy.send_event(Event::Desktop);
     for arg in &custom {
         if arg == "--open-library" { let _ = proxy.send_event(Event::Tray); }
+    }
+    if let Some(message) = warning {
+        rfd::MessageDialog::new().set_title("MagTion 便签目录").set_description(&message).show();
     }
     let mut initialized = false;
     event_loop.run(move |event, target, flow| {
