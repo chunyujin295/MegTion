@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub(crate) struct Bounds {
     pub x: i32,
     pub y: i32,

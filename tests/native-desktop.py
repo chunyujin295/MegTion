@@ -35,6 +35,7 @@ get_rect = api(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
 get_client = api(user, "GetClientRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
 client_to_screen = api(user, "ClientToScreen", W.BOOL, W.HWND, C.POINTER(W.POINT))
 get_dpi = api(user, "GetDpiForWindow", W.UINT, W.HWND)
+get_system_metrics = api(user, "GetSystemMetrics", C.c_int, C.c_int)
 set_pos = api(user, "SetWindowPos", W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
 get_style = api(user, "GetWindowLongPtrW", C.c_ssize_t, W.HWND, C.c_int)
 send_message = api(user, "SendMessageW", C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
@@ -118,6 +119,17 @@ def client_rect(hwnd):
     bounds, origin = W.RECT(), W.POINT()
     assert get_client(hwnd, C.byref(bounds)) and client_to_screen(hwnd, C.byref(origin))
     return origin.x, origin.y, origin.x + bounds.right, origin.y + bounds.bottom
+
+
+def verify_offscreen_recovery(card, backing):
+    left, top, right, bottom = rect(card)
+    # Simulate the card and its backing being stranded outside the active desktop.
+    offscreen_left = get_system_metrics(76) - (right - left) - 32  # SM_XVIRTUALSCREEN
+    for hwnd in (backing, card):
+        assert set_pos(hwnd, None, offscreen_left, top, 0, 0, 0x15)  # NOSIZE | NOZORDER | NOACTIVATE
+    expected = (left, top, right, bottom)
+    wait("off-screen note returns to its saved position", lambda: rect(card) == expected)
+    wait("frost returns with the recovered note", lambda: client_rect(backing) == client_rect(card))
 
 
 def wait(description, condition, duration=8):
@@ -337,6 +349,8 @@ def main():
         click(expanded[2] - round(52 * scale), expanded[1] + round(22 * scale))
         wait("fold button collapses the card", lambda: rect(card)[3] - rect(card)[1] < 80 * scale)
         moved = check_title()
+        verify_offscreen_recovery(card, backing)
+        print("PASS: an off-screen folded note and its frost return to the desktop", flush=True)
 
         click(moved[2] - round(52 * scale), moved[1] + round(22 * scale))
         wait("expand button restores the card from its new position",

@@ -1,7 +1,7 @@
 {
   "name": "magtion",
   "productName": "MagTion",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
   "main": "desktop/main.cjs",
   "scripts": {

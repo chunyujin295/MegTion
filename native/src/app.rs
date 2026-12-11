@@ -116,6 +116,7 @@ pub(crate) struct App {
     hidden: bool,
     save_by: Option<Instant>,
     restack_by: Instant,
+    displays: Vec<platform::Display>,
     pending_focus: Option<Uuid>,
     drag: Option<Drag>,
     dragging_at: Instant,
@@ -139,6 +140,7 @@ impl App {
         if store.first_run && store.notes.is_empty() && default_data_location {
             let parent = base.parent().unwrap_or(base);
             for name in [
+                "MagTion-0.7.0-win-x64",
                 "MagTion-0.6.0-win-x64", "MagTion-0.5.0-win-x64", "MagTion-0.4.0-win-x64",
                 "MagTion-0.3.0-win-x64", "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64",
             ] {
@@ -171,7 +173,8 @@ impl App {
         Ok(Self {
             views: HashMap::new(), order: vec![], panel: None, inspector: None, view: "library",
             store, data_location, default_data_location, data_switch: None, _lock: lock, _tray: tray, window_icon, taskbar_icon, toggle_item, hotkey, startup: startup_enabled(),
-            hidden: false, save_by: None, restack_by: now, pending_focus: None, drag: None,
+            hidden: false, save_by: None, restack_by: now, displays: platform::displays().unwrap_or_default(),
+            pending_focus: None, drag: None,
             dragging_at: now, proxy, context, compositor: None,
         })
     }
@@ -188,7 +191,8 @@ impl App {
         for id in visible {
             if self.note_window(id).is_some() { continue; }
             let note = self.store.get(id).unwrap();
-            let bounds = fit(note.bounds.unwrap_or_else(|| default_bounds(self.order.len())));
+            let bounds = note.bounds.unwrap_or_else(|| default_bounds(self.order.len()));
+            let bounds = fit(bounds).unwrap_or(bounds);
             let folded = note.folded;
             let scale = note.appearance.text_scale;
             let window = self.window_builder(note.label()).with_resizable(false)
@@ -199,9 +203,7 @@ impl App {
                 .with_position(PhysicalPosition::new(bounds.x, bounds.y)).build(target)?;
             let hwnd = platform::hwnd(&window);
             platform::configure_note(hwnd);
-            let mut frame = to_rect(bounds);
-            if folded { frame.bottom = frame.top + collapsed_height(hwnd, scale); }
-            platform::position(hwnd, frame);
+            platform::position(hwnd, note_frame(bounds, folded, scale));
             self.add_view(window, Role::Note(id), true)?;
             self.store.get_mut(id).unwrap().bounds = Some(bounds);
             self.order.push(id);
@@ -582,14 +584,12 @@ impl App {
         Ok(())
     }
 
-    fn size_note(&mut self, id: Uuid) {
+    fn size_note(&self, id: Uuid) {
         if let Some(window) = self.note_window(id) {
             let note = self.store.get(id).unwrap();
             let view = &self.views[&window];
             let hwnd = platform::hwnd(&view.window);
-            let mut frame = to_rect(note.bounds.unwrap());
-            if note.folded { frame.bottom = frame.top + collapsed_height(hwnd, note.appearance.text_scale); }
-            platform::position(hwnd, frame);
+            platform::position(hwnd, note_frame(note.bounds.unwrap(), note.folded, note.appearance.text_scale));
             self.align_frost(window);
         }
     }
@@ -623,9 +623,52 @@ impl App {
         back.resize(rect.right - rect.left, rect.bottom - rect.top);
     }
 
+    fn recover_offscreen_notes(&mut self) {
+        let Some(displays) = platform::displays() else { return; };
+        let Some(primary) = displays.iter().find(|display| display.primary) else { return; };
+        let mut bounds_changed = false;
+        for (&key, view) in &self.views {
+            let Role::Note(id) = view.role else { continue; };
+            let note = self.store.get_mut(id).unwrap();
+            let saved = note.bounds.unwrap();
+            let hwnd = platform::hwnd(&view.window);
+
+            let disconnected = self.displays.iter().find(|display| display.contains(saved.x, saved.y))
+                .filter(|source| !displays.iter().any(|display| display.device == source.device));
+            let dragging = self.drag.as_ref().is_some_and(|drag| drag.window == key);
+            let bounds = if let Some(source) = disconnected {
+                if dragging { self.drag = None; }
+                relocate_note(saved, source, primary)
+            } else {
+                if dragging { continue; }
+                let on_display = platform::window_on_display(hwnd);
+                if on_display && platform::point_on_display(saved.x, saved.y) { continue; }
+
+                let mut preferred = saved;
+                if on_display {
+                    let frame = platform::rect(hwnd);
+                    if platform::point_on_display(frame.left, frame.top) {
+                        preferred.x = frame.left;
+                        preferred.y = frame.top;
+                    }
+                }
+                let Some(bounds) = fit(preferred) else { continue; };
+                bounds
+            };
+            note.bounds = Some(bounds);
+            platform::restore_window(hwnd);
+            if let Some(back) = &view.frost { platform::restore_window(platform::hwnd(&back.window)); }
+            self.size_note(id);
+            bounds_changed |= saved != bounds;
+        }
+        self.displays = displays;
+        if bounds_changed { self.changed(None); }
+    }
+
     pub fn restack(&mut self) {
         self.restack_by = Instant::now() + Duration::from_millis(290);
         if self.hidden { return; }
+        self.recover_offscreen_notes();
         let mut stack: Vec<HWND> = vec![];
         if let Some(id) = self.inspector {
             if let Some(view) = self.views.get(&id).filter(|view| view.ready) { stack.push(platform::hwnd(&view.window)); }
@@ -889,21 +932,25 @@ fn same_directory(left: &Path, right: &Path) -> bool {
     left == right || left.canonicalize().is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
 }
 
-fn collapsed_height(window: HWND, scale: i32) -> i32 {
-    (44.0_f64.max(24.0 + 20.0 * f64::from(scale) / 100.0) * platform::dpi(window)).ceil() as i32
+fn collapsed_height_at(dpi_scale: f64, text_scale: i32) -> i32 {
+    (44.0_f64.max(24.0 + 20.0 * f64::from(text_scale) / 100.0) * dpi_scale).ceil() as i32
 }
 
-fn to_rect(bounds: Bounds) -> RECT {
-    RECT { left: bounds.x, top: bounds.y, right: bounds.x + bounds.width, bottom: bounds.y + bounds.height }
+fn note_frame(bounds: Bounds, folded: bool, text_scale: i32) -> RECT {
+    let height = if folded {
+        let scale = platform::monitor_scale(POINT { x: bounds.x, y: bounds.y });
+        collapsed_height_at(scale, text_scale)
+    } else { bounds.height };
+    RECT { left: bounds.x, top: bounds.y, right: bounds.x + bounds.width, bottom: bounds.y + height }
 }
 
 fn from_rect(rect: RECT) -> Bounds {
     Bounds { x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top }
 }
 
-fn fit(bounds: Bounds) -> Bounds {
+fn fit(bounds: Bounds) -> Option<Bounds> {
     let area = platform::work_area(POINT { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 });
-    fit_to_area(bounds, area)
+    (area.right > area.left && area.bottom > area.top).then(|| fit_to_area(bounds, area))
 }
 
 fn fit_to_area(mut bounds: Bounds, area: RECT) -> Bounds {
@@ -912,6 +959,21 @@ fn fit_to_area(mut bounds: Bounds, area: RECT) -> Bounds {
     bounds.x = bounds.x.clamp(area.left, (area.right - bounds.width).max(area.left));
     bounds.y = bounds.y.clamp(area.top, (area.bottom - bounds.height).max(area.top));
     bounds
+}
+
+fn relocate_note(saved: Bounds, source: &platform::Display, primary: &platform::Display) -> Bounds {
+    let from = source.work;
+    let to = primary.work;
+    let pixels = |distance| (f64::from(distance) * primary.scale / source.scale).round() as i32;
+    let width = pixels(saved.width);
+    let height = pixels(saved.height);
+    let left = saved.x - from.left;
+    let right = from.right - (saved.x + saved.width);
+    let top = saved.y - from.top;
+    let bottom = from.bottom - (saved.y + saved.height);
+    let x = if left <= right { to.left + pixels(left) } else { to.right - width - pixels(right) };
+    let y = if top <= bottom { to.top + pixels(top) } else { to.bottom - height - pixels(bottom) };
+    fit_to_area(Bounds { x, y, width, height }, to)
 }
 
 fn default_note_size(dpi: f64) -> (i32, i32) {
@@ -975,4 +1037,18 @@ fn set_startup(enabled: bool) -> Result<()> {
     }
     if !command.creation_flags(0x0800_0000).status()?.success() { anyhow::bail!("无法修改开机启动设置。"); }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_display_preserves_upper_right_margins_at_the_new_scale() {
+        let display = |work, scale| platform::Display { device: [0; 32], frame: work, work, primary: false, scale };
+        let secondary = display(RECT { left: 2608, top: 252, right: 4480, bottom: 1332 }, 1.0);
+        let primary = display(RECT { left: 72, top: 0, right: 2560, bottom: 1600 }, 1.5);
+        let saved = Bounds { x: 4015, y: 275, width: 448, height: 398 };
+        assert_eq!(relocate_note(saved, &secondary, &primary), Bounds { x: 1862, y: 35, width: 672, height: 597 });
+    }
 }

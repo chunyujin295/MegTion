@@ -77,6 +77,48 @@ pub(crate) fn window_work_area(window: HWND) -> RECT {
     monitor_work(monitor)
 }
 
+pub(crate) fn point_on_display(x: i32, y: i32) -> bool {
+    !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+pub(crate) fn window_on_display(window: HWND) -> bool {
+    !unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+pub(crate) struct Display {
+    pub device: [u16; 32],
+    pub frame: RECT,
+    pub work: RECT,
+    pub primary: bool,
+    pub scale: f64,
+}
+
+impl Display {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        (self.frame.left..self.frame.right).contains(&x) &&
+            (self.frame.top..self.frame.bottom).contains(&y)
+    }
+}
+
+pub(crate) fn displays() -> Option<Vec<Display>> {
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } == 0 { return 0; }
+        let bounds = info.monitorInfo;
+        if bounds.rcWork.right <= bounds.rcWork.left || bounds.rcWork.bottom <= bounds.rcWork.top { return 1; }
+        unsafe { &mut *(data as *mut Vec<Display>) }.push(Display {
+            device: info.szDevice, frame: bounds.rcMonitor, work: bounds.rcWork,
+            primary: bounds.dwFlags & MONITORINFOF_PRIMARY != 0, scale: display_scale(monitor),
+        });
+        1
+    }
+
+    let mut displays = Vec::new();
+    let result = unsafe { EnumDisplayMonitors(null_mut(), null(), Some(collect), (&raw mut displays) as LPARAM) };
+    (result != 0 && !displays.is_empty()).then_some(displays)
+}
+
 fn monitor_work(monitor: HMONITOR) -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -109,6 +151,10 @@ pub(crate) fn dpi(window: HWND) -> f64 {
 
 pub(crate) fn monitor_scale(point: POINT) -> f64 {
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    display_scale(monitor)
+}
+
+fn display_scale(monitor: HMONITOR) -> f64 {
     let mut x = 96;
     let mut y = 96;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
@@ -215,10 +261,18 @@ pub(crate) fn configure_note(window: HWND) {
 }
 
 pub(crate) fn position(window: HWND, frame: RECT) {
-    unsafe {
+    let scale = dpi(window);
+    let place = || unsafe {
         SetWindowPos(window, null_mut(), frame.left, frame.top, frame.right - frame.left,
             frame.bottom - frame.top, SWP_NOACTIVATE | SWP_NOZORDER);
-    }
+    };
+    place();
+    // Windows can resize the window during WM_DPICHANGED. Reapply our physical bounds at the new scale.
+    if dpi(window) != scale { place(); }
+}
+
+pub(crate) fn restore_window(window: HWND) {
+    unsafe { if IsIconic(window) != 0 { ShowWindow(window, SW_SHOWNOACTIVATE); } }
 }
 
 pub(crate) fn move_window(window: HWND, left: i32, top: i32) {
@@ -270,7 +324,7 @@ pub(crate) fn stack_desktop(windows: &[HWND]) {
 
         let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
         for &window in windows {
-            if IsIconic(window) != 0 { ShowWindow(window, SW_SHOWNOACTIVATE); }
+            restore_window(window);
             if GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 {
                 SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
             }
