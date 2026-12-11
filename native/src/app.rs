@@ -139,8 +139,8 @@ impl App {
         if store.first_run && store.notes.is_empty() && default_data_location {
             let parent = base.parent().unwrap_or(base);
             for name in [
-                "MagTion-0.5.0-win-x64", "MagTion-0.4.0-win-x64", "MagTion-0.3.0-win-x64",
-                "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64",
+                "MagTion-0.6.0-win-x64", "MagTion-0.5.0-win-x64", "MagTion-0.4.0-win-x64",
+                "MagTion-0.3.0-win-x64", "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64",
             ] {
                 let source = parent.join(name).join("data");
                 if source.join("state.json").exists() && store.import_library(&source).is_ok() { break; }

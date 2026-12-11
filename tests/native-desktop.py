@@ -304,20 +304,45 @@ def main():
         wait("resizing finishes before the next mouse action",
              lambda: saved_note()["bounds"]["width"] == resized[2] - resized[0])
         assert "paper" not in saved_note()["appearance"], "Obsolete appearance flag was saved"
-        click(resized[2] - round(52 * scale), resized[1] + round(22 * scale))
+
+        def check_title():
+            left, top, right, bottom = rect(card)
+            x, y = (left + right) // 2, top + round(22 * scale)
+            click(x, y)
+            wait("clicking the title focuses the note", lambda: foreground() == card)
+            type_character("验")
+            time.sleep(.15)
+            assert named_window("MagTionDesktopCard", "今日清单", process.pid) == card
+            time.sleep(.5)
+            click(x, y)
+            click(x, y)
+            type_character("验")
+            wait("double-clicking the title enables editing",
+                 lambda: named_window("MagTionDesktopCard", "验", process.pid) == card)
+            keyboard(0x1B, 0, 0, 0)
+            keyboard(0x1B, 0, 2, 0)
+            wait("Escape restores the title",
+                 lambda: named_window("MagTionDesktopCard", "今日清单", process.pid) == card)
+            drag(x, y, 7, 5)
+            wait("dragging the selected title moves the note and saves its position",
+                 lambda: saved_note()["bounds"]["x"] >= left + 25)
+            moved = rect(card)
+            assert moved[1] >= top + 20 and moved[3] - moved[1] == bottom - top
+            type_character("验")
+            time.sleep(.15)
+            assert named_window("MagTionDesktopCard", "今日清单", process.pid) == card
+            return moved
+
+        expanded = check_title()
+        click(expanded[2] - round(52 * scale), expanded[1] + round(22 * scale))
         wait("fold button collapses the card", lambda: rect(card)[3] - rect(card)[1] < 80 * scale)
-        folded = rect(card)
-        drag((folded[0] + folded[2]) // 2, (folded[1] + folded[3]) // 2, 7, 5)
-        wait("dragging over the folded title moves the card and saves its position",
-             lambda: saved_note()["bounds"]["x"] >= folded[0] + 25)
-        moved = rect(card)
-        assert moved[1] >= folded[1] + 20 and moved[3] - moved[1] == folded[3] - folded[1]
+        moved = check_title()
 
         click(moved[2] - round(52 * scale), moved[1] + round(22 * scale))
         wait("expand button restores the card from its new position",
              lambda: rect(card)[3] - rect(card)[1] == resized[3] - resized[1])
         assert rect(card)[:2] == moved[:2]
-        print("PASS: the folded title area drags the note and the expand button still works", flush=True)
+        print("PASS: title selection, editing and dragging work in both expanded and folded notes", flush=True)
     finally:
         if ordinary is not None:
             ordinary.destroy()

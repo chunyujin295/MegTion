@@ -6,6 +6,7 @@ import Image from '@tiptap/extension-image';
 import { Markdown } from '@tiptap/markdown';
 import { MarkdownTableInput, MarkdownTaskItem, pasteMarkdown, trailingParagraphDecorations } from './markdown.js';
 import { editTableCell, removeTable, resizeTable, tableAtContext } from './table-editing.js';
+import { emojiGroups } from './title-emojis.js';
 
 const root = document.getElementById('app');
 const api = window.magtion;
@@ -34,13 +35,6 @@ const palette = [
   ['杏黄', '#FFEDBB'], ['薄荷', '#CFECD9'], ['浅紫', '#E9DDF6'],
   ['珊瑚', '#FADBD6'], ['天空', '#D9E9F8'], ['雾灰', '#E5EBE7']
 ];
-const titleEmojis = [
-  ['微笑', '😊'], ['开心', '😀'], ['庆祝', '🎉'], ['爱心', '❤️'], ['点赞', '👍'], ['闪光', '✨'],
-  ['星标', '⭐'], ['图钉', '📌'], ['笔记', '📝'], ['日历', '📅'], ['提醒', '⏰'], ['目标', '🎯'],
-  ['完成', '✅'], ['取消', '❌'], ['注意', '⚠️'], ['疑问', '❓'], ['进行中', '🚧'], ['灵感', '💡'],
-  ['阅读', '📚'], ['工作', '💼'], ['休息', '☕'], ['火焰', '🔥'], ['嫩芽', '🌱'], ['礼物', '🎁']
-];
-
 function element(tag, className, text) {
   const item = document.createElement(tag);
   if (className) item.className = className;
@@ -140,7 +134,7 @@ function appearanceControls(initial, changed) {
   return controls;
 }
 
-function titleEmojiPicker(title) {
+function titleEmojiPicker(title, beginEdit, endEdit) {
   const picker = element('div', 'emoji-picker');
   picker.id = 'title-emoji-picker';
   picker.popover = 'auto';
@@ -149,27 +143,58 @@ function titleEmojiPicker(title) {
   const trigger = button('表情', () => {}, { glyph: 'smile', className: 'icon', only: true });
   trigger.setAttribute('popovertarget', picker.id);
 
-  const options = titleEmojis.map(([label, emoji]) => {
-    const option = button(label, () => {
-      const { selectionStart: start, selectionEnd: end } = title;
-      if (title.readOnly || title.value.length - (end - start) + emoji.length > title.maxLength) return;
-      picker.hidePopover();
-      title.focus();
-      title.setSelectionRange(start, end);
-      if (!document.execCommand('insertText', false, emoji)) {
-        title.setRangeText(emoji, start, end, 'end');
-        title.dispatchEvent(new Event('input', { bubbles: true }));
+  const filters = element('div', 'emoji-filters');
+  const search = element('input');
+  search.type = 'search';
+  search.placeholder = '搜索表情';
+  search.setAttribute('aria-label', '搜索表情');
+  const category = element('select');
+  category.setAttribute('aria-label', '表情分类');
+  category.append(element('option', '', '全部分类'));
+  for (const [name] of emojiGroups) category.append(element('option', '', name));
+  const grid = element('div', 'emoji-grid');
+  filters.append(search, category);
+  picker.append(filters, grid);
+  let start, end, wasEditing;
+
+  function render() {
+    const query = search.value.trim();
+    const visible = category.selectedIndex ? [emojiGroups[category.selectedIndex - 1]] : emojiGroups;
+    const remaining = title.maxLength - title.value.length + end - start;
+    grid.replaceChildren();
+    for (const [, entries] of visible) {
+      for (const [label, emoji] of entries) {
+        if (query && !label.includes(query) && !emoji.includes(query)) continue;
+        const option = button(label, () => {
+          picker.hidePopover();
+          if (!beginEdit()) return;
+          title.setSelectionRange(start, end);
+          if (!document.execCommand('insertText', false, emoji)) {
+            title.setRangeText(emoji, start, end, 'end');
+            title.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          if (!wasEditing) endEdit();
+        }, { only: true });
+        option.textContent = emoji;
+        option.disabled = emoji.length > remaining;
+        grid.append(option);
       }
-    }, { only: true });
-    option.textContent = emoji;
-    return option;
-  });
-  picker.append(...options);
+    }
+    if (!grid.childElementCount) grid.append(element('span', 'emoji-empty', '没有匹配的表情'));
+    picker.scrollTop = 0;
+  }
+
+  search.addEventListener('input', render);
+  category.addEventListener('change', render);
   picker.addEventListener('beforetoggle', event => {
     if (event.newState !== 'open') return;
-    picker.style.setProperty('--picker-top', `${trigger.getBoundingClientRect().bottom + 5}px`);
-    const remaining = title.maxLength - title.value.length + title.selectionEnd - title.selectionStart;
-    for (const option of options) option.disabled = option.textContent.length > remaining;
+    const top = Math.max(6, Math.min(trigger.getBoundingClientRect().bottom + 5, window.innerHeight - 116));
+    picker.style.setProperty('--picker-top', `${top}px`);
+    wasEditing = !title.readOnly;
+    start = wasEditing ? title.selectionStart : title.value.length;
+    end = wasEditing ? title.selectionEnd : start;
+    search.value = '';
+    render();
   });
   window.addEventListener('blur', () => picker.hidePopover());
   return { trigger, picker };
@@ -197,15 +222,34 @@ function noteUi(model) {
   const title = element('input', 'note-title');
   title.value = note.title;
   title.maxLength = 120;
+  title.readOnly = true;
   title.placeholder = '未命名便签';
   title.setAttribute('aria-label', '便签标题');
+  title.setAttribute('aria-keyshortcuts', 'Enter F2');
+  title.title = '双击编辑标题，拖动可移动便签';
+  let titleBeforeEdit;
+
+  function beginTitleEdit() {
+    if (preparingDataSwitch) return false;
+    if (title.readOnly) titleBeforeEdit = title.value;
+    title.readOnly = false;
+    title.focus({ preventScroll: true });
+    return true;
+  }
+
+  function endTitleEdit() {
+    title.readOnly = true;
+    title.setSelectionRange(0, 0);
+    title.scrollLeft = 0;
+  }
+
   title.addEventListener('input', () => {
     note.title = title.value;
     action('title', title.value);
   });
   const fold = button('折叠便签', () => { flush(); action('fold'); }, { glyph: 'minus', className: 'icon', only: true });
   const more = button('便签外观', () => { flush(); action('appearance'); }, { glyph: 'ellipsis', className: 'icon', only: true });
-  const { trigger: emojiButton, picker: emojiPicker } = titleEmojiPicker(title);
+  const { trigger: emojiButton, picker: emojiPicker } = titleEmojiPicker(title, beginTitleEdit, endTitleEdit);
   top.append(grip, title, emojiButton, fold, more);
   const body = element('div', 'note-body');
   const menu = element('div', 'editor-popup editor-menu');
@@ -232,7 +276,29 @@ function noteUi(model) {
     setDrag(handle, edge);
     card.append(handle);
   }
-  setDrag(top, 'move', target => grip.contains(target) || (note.folded && !target.closest('button')));
+  setDrag(grip, 'move');
+  let titleDragged = false;
+  title.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !title.readOnly) return;
+    titleDragged = false;
+    title.focus({ preventScroll: true });
+  });
+  setDrag(title, 'move', {
+    canStart: () => title.readOnly && !preparingDataSwitch,
+    threshold: 4,
+    onStart: () => { titleDragged = true; }
+  });
+  title.addEventListener('dblclick', event => {
+    if (event.button !== 0 || titleDragged || !title.readOnly || !beginTitleEdit()) return;
+    event.preventDefault();
+    title.select();
+  });
+  document.addEventListener('focusin', event => {
+    if (!title.readOnly && event.target !== title && event.target !== emojiButton && !emojiPicker.contains(event.target)) {
+      endTitleEdit();
+    }
+  });
+  window.addEventListener('blur', endTitleEdit);
   root.append(card);
 
   const extensions = [
@@ -252,7 +318,19 @@ function noteUi(model) {
     onUpdate: () => scheduleSave()
   });
   title.addEventListener('keydown', event => {
-    if (event.key === 'Enter' && !note.folded) editor.commands.focus('end');
+    if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (title.readOnly && ['Enter', 'F2'].includes(event.key)) {
+      event.preventDefault();
+      if (!event.repeat && beginTitleEdit()) title.select();
+    } else if (!title.readOnly && ['Enter', 'Escape'].includes(event.key)) {
+      event.preventDefault();
+      if (event.repeat) return;
+      if (event.key === 'Escape' && title.value !== titleBeforeEdit) {
+        title.value = titleBeforeEdit;
+        title.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      endTitleEdit();
+    }
   });
 
   function focusBody() {
@@ -512,8 +590,6 @@ function noteUi(model) {
     card.classList.toggle('translucent', current.opacity < 70);
     card.classList.toggle('frosted', current.frosted && current.opacity < 100);
     card.classList.toggle('folded', note.folded);
-    title.readOnly = note.folded || preparingDataSwitch;
-    title.tabIndex = note.folded ? -1 : 0;
     emojiButton.hidden = note.folded;
     body.hidden = note.folded;
     if (note.folded) {
@@ -536,7 +612,9 @@ function noteUi(model) {
     if (update.prepareDataSwitch) {
       flush();
       preparingDataSwitch = true;
-      title.readOnly = true;
+      endTitleEdit();
+      emojiPicker.hidePopover();
+      emojiButton.disabled = true;
       source.readOnly = true;
       editor.setEditable(false, false);
       action('data-switch-ready', update.prepareDataSwitch);
@@ -544,6 +622,7 @@ function noteUi(model) {
     }
     if (update.resumeAfterDataSwitch) {
       preparingDataSwitch = false;
+      emojiButton.disabled = false;
       source.readOnly = false;
       editor.setEditable(true, false);
     }
@@ -557,7 +636,7 @@ function noteUi(model) {
     if ('wallpaper' in update) visual = update.wallpaper;
     if ('noteFont' in update) applyFont(update.noteFont);
     style();
-    if (update.focusTitle && !note.folded) { title.focus(); title.select(); }
+    if (update.focusTitle) title.focus({ preventScroll: true });
   });
   style();
   return command => {
@@ -568,20 +647,33 @@ function noteUi(model) {
   };
 }
 
-function setDrag(handle, edge, canStart = () => true) {
+function setDrag(handle, edge, { canStart = () => true, threshold = 0, onStart } = {}) {
   let pointer;
+  let origin;
+  let active = false;
+  function start() {
+    active = true;
+    onStart?.();
+    api.drag('start', { edge });
+  }
   handle.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || pointer !== undefined || !canStart(event.target)) return;
+    if (event.button !== 0 || pointer !== undefined || !canStart()) return;
     pointer = event.pointerId;
     handle.setPointerCapture(pointer);
-    api.drag('start', { edge });
+    if (threshold) origin = { x: event.screenX, y: event.screenY };
+    else start();
     event.preventDefault();
+  });
+  if (threshold) handle.addEventListener('pointermove', event => {
+    if (event.pointerId !== pointer || active) return;
+    if (Math.hypot(event.screenX - origin.x, event.screenY - origin.y) >= threshold) start();
   });
   for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     handle.addEventListener(eventName, event => {
       if (event.pointerId !== pointer) return;
       pointer = undefined;
-      api.drag('end');
+      if (active) api.drag('end');
+      active = false;
     });
   }
 }

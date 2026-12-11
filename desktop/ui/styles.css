@@ -106,11 +106,7 @@ button.primary:hover { background: var(--accent-hover); }
   padding: 8px 8px 8px 10px;
   border-bottom: 1px solid color-mix(in srgb, var(--note-ink) 13%, transparent);
 }
-.folded .note-bar {
-  border-color: transparent; height: 100%; cursor: grab; touch-action: none; user-select: none;
-}
-.folded .note-bar:active { cursor: grabbing; }
-.folded .note-title { pointer-events: none; }
+.folded .note-bar { border-color: transparent; height: 100%; }
 .note-grip { min-width: 15px; opacity: .68; cursor: grab; touch-action: none; }
 .note-grip:active { cursor: grabbing; }
 .note-grip .glyph { width: 13px; }
@@ -118,16 +114,29 @@ button.primary:hover { background: var(--accent-hover); }
   flex: 1; min-width: 0; width: 100%; padding: 2px 4px; font-size: calc(13px * var(--text-scale));
   font-weight: 650; text-overflow: ellipsis; background: transparent; border: 0; border-radius: 3px;
 }
+.note-title[readonly] { cursor: grab; caret-color: transparent; user-select: none; touch-action: none; }
+.note-title[readonly]:focus { background: var(--note-hover); }
+.note-title[readonly]:active { cursor: grabbing; }
+.note-title:not([readonly]) { cursor: text; background: var(--note-hover); }
 .note-title::placeholder { color: currentColor; opacity: .7; }
 .note .icon:hover, .note .icon[aria-pressed=true] { background: var(--note-hover); }
 .emoji-picker:popover-open {
   position: fixed; inset: var(--picker-top) 6px auto auto; margin: 0;
-  width: min(230px, calc(100vw - 12px)); max-height: calc(100vh - var(--picker-top) - 6px);
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(28px, 1fr)); gap: 3px;
-  overflow: auto; padding: 5px; border: 1px solid var(--rule); border-radius: 6px;
-  background: var(--paper); box-shadow: 0 3px 12px var(--popup-shadow); text-shadow: none;
+  width: min(286px, calc(100vw - 12px)); max-height: min(286px, calc(100vh - var(--picker-top) - 6px));
+  overflow: auto; padding: 0 6px 6px; border: 1px solid var(--rule); border-radius: 6px;
+  color: var(--ink); background: var(--paper); box-shadow: 0 3px 12px var(--popup-shadow); text-shadow: none;
 }
-.emoji-picker button { min-height: 30px; padding: 2px; border: 0; font: 17px/1 "Segoe UI Emoji", sans-serif; }
+.emoji-filters {
+  position: sticky; top: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 86px); gap: 5px;
+  padding-block: 6px; background: var(--paper);
+}
+.emoji-filters > * {
+  min-width: 0; height: 26px; border: 1px solid var(--rule); border-radius: 4px; background: var(--paper);
+  padding-inline: 4px; font: 12px var(--ui-font);
+}
+.emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(28px, 1fr)); gap: 3px; }
+.emoji-grid button { min-width: 0; min-height: 30px; padding: 2px; border: 0; font: 17px/1 "Segoe UI Emoji", sans-serif; }
+.emoji-empty { grid-column: 1 / -1; padding: 6px; color: var(--quiet); font-size: 12px; }
 .note-body { min-height: 0; flex: 1; display: flex; flex-direction: column; }
 .body-scroll {
   min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain;
