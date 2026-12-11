@@ -8,6 +8,7 @@ const defaults = Object.freeze({ color: '#FFEDBB', opacity: 100, textScale: 100,
 const canonicalId = value => typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(value)
   ? value.toLowerCase() : null;
 const clamp = (value, min, max, fallback) => Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+const isBlank = note => !note.title.trim() && !note.body.trim();
 
 function appearance(value = {}) {
   return {
@@ -126,12 +127,11 @@ class Store {
   }
 
   trash(note) {
-    if (note.title.trim() || note.body.trim()) note.archived = true;
-    else {
+    if (isBlank(note)) {
       this.notes.delete(note.id);
       this.changedBodies.delete(note.id);
       this.removed.add(note.id);
-    }
+    } else note.archived = true;
     this.mark();
   }
 
@@ -205,4 +205,4 @@ class Store {
   }
 }
 
-module.exports = { Store, appearance, boundsOf, clamp };
+module.exports = { Store, appearance, boundsOf, clamp, isBlank };

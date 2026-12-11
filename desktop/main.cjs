@@ -4,7 +4,7 @@ const { app, BrowserWindow, Menu, Tray, clipboard, dialog, globalShortcut, ipcMa
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { Store, appearance } = require('./state.cjs');
+const { Store, appearance, isBlank } = require('./state.cjs');
 const native = require('./native.cjs');
 
 const appDir = app.isPackaged ? path.dirname(process.execPath) : path.resolve(__dirname, '..');
@@ -248,11 +248,22 @@ function newNote(anchor) {
   return addNote({ bounds: fit({ x, y, width, height }, area) });
 }
 
-function trashNote(note) {
+function trashNote(note, expectedBlank) {
   const context = notes.get(note.id);
   if (context?.ready && !context.window.isDestroyed() && !context.window.webContents.isDestroyed()) {
-    update(context.window, { trashRequested: true });
-  } else hideNote(note, true);
+    update(context.window, { trashRequested: true, expectedBlank });
+  } else finishTrashNote(note, expectedBlank);
+}
+
+function finishTrashNote(note, expectedBlank) {
+  const blank = isBlank(note);
+  if (typeof expectedBlank === 'boolean' && expectedBlank !== blank) {
+    if (inspector && !inspector.isDestroyed() && senders.get(inspector.webContents.id)?.note?.id === note.id) {
+      update(inspector, { trashStatus: blank });
+    }
+    return;
+  }
+  hideNote(note, true);
 }
 
 function hideNote(note, archived) {
@@ -298,8 +309,8 @@ function openPanel(view = 'library') {
   }
 }
 
-function openInspector(context) {
-  if (inspector && !inspector.isDestroyed() && senders.get(inspector.webContents.id)?.note?.id === context.note.id) {
+function openInspector(context, confirmDelete) {
+  if (!confirmDelete && inspector && !inspector.isDestroyed() && senders.get(inspector.webContents.id)?.note?.id === context.note.id) {
     closeInspector();
     return;
   }
@@ -311,6 +322,7 @@ function openInspector(context) {
     ...bounds, resizable: false, skipTaskbar: true, hasShadow: true,
     backgroundColor: '#fcfdfb', title: '便签外观', parent: context.window
   }, context.note);
+  next.confirmDelete = confirmDelete;
   inspector = next.window;
   inspector.on('closed', () => {
     if (inspector === next.window) inspector = undefined;
@@ -447,7 +459,9 @@ function allowContext(event) {
 ipcMain.handle('magtion:init', event => {
   const context = allowContext(event);
   if (context.kind === 'note') return { kind: 'note', note: context.note, wallpaper: wallpaperInfo(context), noteFont: store.preferences.noteFont, theme: store.preferences.theme };
-  if (context.kind === 'appearance') return { kind: 'appearance', note: context.note, theme: store.preferences.theme };
+  if (context.kind === 'appearance') return {
+    kind: 'appearance', note: context.note, confirmDelete: context.confirmDelete, theme: store.preferences.theme
+  };
   return { kind: 'panel', view: context.view, library: library(), preferences: store.preferences,
     startup: getStartup(), startupAvailable: app.isPackaged, dataDir, activeHotkey: hotkey, fontFamilies: native.fontFamilies() };
 });
@@ -484,15 +498,21 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
       note.title = values.slice(0, 120); window.setTitle(displayName(note)); save(); refreshPanel();
     }
     if (action === 'fold') toggleFold(context);
-    if (action === 'trash') hideNote(note, true);
-    if (action === 'appearance') openInspector(context);
+    if (action === 'hide') hideNote(note, false);
+    if (action === 'export') await exportMarkdown(note, window);
+    if (action === 'trash') finishTrashNote(note, values);
+    if (action === 'appearance') openInspector(context, values?.confirmDelete === true);
     if (action === 'paste') return clipboard.readText();
     return;
   }
   if (kind === 'appearance') {
     if (action === 'style') applyAppearance(note, values);
     if (action === 'hide') hideNote(note, false);
-    if (action === 'trash') trashNote(note);
+    if (action === 'trash-status') return isBlank(note);
+    if (action === 'trash-confirm' && typeof values === 'boolean') {
+      trashNote(note, values);
+      return true;
+    }
     if (action === 'export') await exportMarkdown(note, window);
     return;
   }

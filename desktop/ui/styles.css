@@ -10,6 +10,9 @@
   --accent: #174b3d;
   --on-accent: #f4fff8;
   --accent-hover: #226650;
+  --danger: #b42318;
+  --danger-hover: #951e16;
+  --on-danger: #fff;
   --focus: #5a937e;
   --popup-shadow: #162b2350;
   --grid-selected: #cde7d9;
@@ -26,6 +29,9 @@
   --accent: #9bd9bc;
   --on-accent: #13251b;
   --accent-hover: #b5e9d0;
+  --danger: #f08078;
+  --danger-hover: #ff9a92;
+  --on-danger: #37100d;
   --focus: #88c9aa;
   --popup-shadow: #0009;
   --grid-selected: #355c4c;
@@ -305,7 +311,7 @@ button.primary:hover { background: var(--accent-hover); }
   width: var(--setting-control-width); min-width: 0; padding: 4px 7px; background: var(--paper);
   border: 1px solid var(--rule); border-radius: 5px;
 }
-.shortcut-setting kbd {
+:is(.shortcut-setting, .inspector-actions) kbd {
   font: inherit; white-space: nowrap; color: var(--quiet); background: var(--subtle); padding: 2px 6px; border-radius: 4px;
 }
 .settings-section .appearance-controls { gap: 2px; }
@@ -346,4 +352,17 @@ button.primary:hover { background: var(--accent-hover); }
 .inspector-content { padding: 9px 12px 12px; flex: 1; min-height: 0; overflow: auto; }
 .inspector-actions { display: grid; gap: 4px; border-top: 1px solid var(--rule); padding-top: 7px; margin-top: 8px; }
 .inspector-actions button { justify-content: start; min-height: 26px; border: 0; font-size: 12px; }
+.inspector-actions kbd { margin-inline-start: auto; padding-block: 0; }
+.trash-confirmation {
+  width: calc(100% - 24px); max-width: 320px; padding: 14px;
+  background: var(--paper); color: var(--ink); border: 1px solid var(--rule); border-radius: 8px;
+  box-shadow: 0 6px 24px var(--popup-shadow);
+}
+.trash-confirmation::backdrop { background: #0005; }
+.trash-confirmation h2 { font-size: 15px; margin: 0; }
+.trash-confirmation p { margin: 8px 0 14px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.confirm-actions button { min-width: 48px; }
+.confirm-actions .danger { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
+.confirm-actions .danger:hover { background: var(--danger-hover); }
 .error { padding: 12px; background: var(--paper); color: var(--ink); }

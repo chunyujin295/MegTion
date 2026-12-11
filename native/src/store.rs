@@ -77,6 +77,10 @@ pub(crate) struct Note {
 }
 
 impl Note {
+    pub fn is_blank(&self) -> bool {
+        self.title.trim().is_empty() && self.body.trim().is_empty()
+    }
+
     pub fn label(&self) -> &str {
         let title = self.title.trim();
         if title.is_empty() { "未命名便签" } else { title }
@@ -201,8 +205,7 @@ impl Store {
 
     pub fn trash(&mut self, id: Uuid) {
         let Some(index) = self.notes.iter().position(|note| note.id == id) else { return; };
-        let note = &self.notes[index];
-        if note.title.trim().is_empty() && note.body.trim().is_empty() {
+        if self.notes[index].is_blank() {
             self.notes.remove(index);
             self.bodies.remove(&id);
             self.removed.insert(id);

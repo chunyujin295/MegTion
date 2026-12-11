@@ -1,4 +1,4 @@
-use crate::{data_location::{lock_directory, DataLocation}, frost::{CompositorContext, FrostBackdrop}, platform, store::{Bounds, Store, ThemeMode}};
+use crate::{data_location::{lock_directory, DataLocation}, frost::{CompositorContext, FrostBackdrop}, platform, store::{Bounds, Note, Store, ThemeMode}};
 use anyhow::{Context, Result};
 use include_dir::{Dir, include_dir};
 use serde::Deserialize;
@@ -50,7 +50,7 @@ pub(crate) enum Event {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Note(Uuid),
-    Appearance(Uuid),
+    Appearance { id: Uuid, confirm_delete: bool },
     Panel,
 }
 
@@ -138,7 +138,10 @@ impl App {
         let mut store = Store::open(directory.clone())?;
         if store.first_run && store.notes.is_empty() && default_data_location {
             let parent = base.parent().unwrap_or(base);
-            for name in ["MagTion-0.4.0-win-x64", "MagTion-0.3.0-win-x64", "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64"] {
+            for name in [
+                "MagTion-0.5.0-win-x64", "MagTion-0.4.0-win-x64", "MagTion-0.3.0-win-x64",
+                "MagTion-0.2.0-win-x64", "MagTion-0.1.0-win-x64",
+            ] {
                 let source = parent.join(name).join("data");
                 if source.join("state.json").exists() && store.import_library(&source).is_ok() { break; }
             }
@@ -258,8 +261,10 @@ impl App {
         Ok(())
     }
 
-    fn open_inspector(&mut self, target: &EventLoopWindowTarget<Event>, id: Uuid) -> Result<()> {
-        if self.inspector.and_then(|key| self.views.get(&key)).is_some_and(|view| view.role == Role::Appearance(id)) {
+    fn open_inspector(&mut self, target: &EventLoopWindowTarget<Event>, id: Uuid, confirm_delete: bool) -> Result<()> {
+        if !confirm_delete && self.inspector.and_then(|key| self.views.get(&key))
+            .is_some_and(|view| matches!(view.role, Role::Appearance { id: owner, .. } if owner == id))
+        {
             self.close_inspector();
             return Ok(());
         }
@@ -277,7 +282,7 @@ impl App {
             .with_skip_taskbar(true).with_resizable(false).with_owner_window(card.window.hwnd())
             .with_position(PhysicalPosition::new(x, y)).with_inner_size(PhysicalSize::new(w, h)).build(target)?;
         platform::constrain_desktop_layer(platform::hwnd(&window));
-        self.inspector = Some(self.add_view(window, Role::Appearance(id), false)?);
+        self.inspector = Some(self.add_view(window, Role::Appearance { id, confirm_delete }, false)?);
         Ok(())
     }
 
@@ -290,7 +295,7 @@ impl App {
         let Some(view) = self.views.get(&id) else { return; };
         match view.role {
             Role::Panel => view.window.set_visible(false),
-            Role::Appearance(_) => self.close_inspector(),
+            Role::Appearance { .. } => self.close_inspector(),
             Role::Note(note) => self.hide_note(note, false),
         }
     }
@@ -303,7 +308,7 @@ impl App {
             Event::New => {
                 let active = platform::foreground_window();
                 let anchor = self.views.values().find_map(|view| match view.role {
-                    Role::Note(id) | Role::Appearance(id) if platform::hwnd(&view.window) == active => Some(id),
+                    Role::Note(id) | Role::Appearance { id, .. } if platform::hwnd(&view.window) == active => Some(id),
                     _ => None,
                 });
                 self.new_note(target, anchor)?;
@@ -352,7 +357,9 @@ impl App {
         if action == "init" {
             return Ok(match role {
                 Role::Note(id) => json!({ "kind": "note", "note": self.store.get(id), "noteFont": self.store.preferences.note_font, "theme": self.store.preferences.theme }),
-                Role::Appearance(id) => json!({ "kind": "appearance", "note": self.store.get(id), "theme": self.store.preferences.theme }),
+                Role::Appearance { id, confirm_delete } => json!({
+                    "kind": "appearance", "note": self.store.get(id), "confirmDelete": confirm_delete, "theme": self.store.preferences.theme,
+                }),
                 Role::Panel => json!({
                     "kind": "panel", "view": self.view, "library": self.library(), "preferences": self.store.preferences,
                     "startup": self.startup, "startupAvailable": true, "dataDir": self.store.directory,
@@ -373,7 +380,7 @@ impl App {
                 self.views[&key].update(json!({ "noteFont": self.store.preferences.note_font }));
                 if let Err(error) = self.sync_frost(target, id) { eprintln!("实时磨砂：{error:#}"); }
                 self.restack();
-            } else if matches!(role, Role::Appearance(_)) {
+            } else if matches!(role, Role::Appearance { .. }) {
                 self.restack();
                 platform::focus_if_exposed(platform::hwnd(&self.views[&key].window));
             } else {
@@ -416,14 +423,16 @@ impl App {
                     self.refresh_panel();
                 },
                 "fold" => self.toggle_fold(id)?,
-                "trash" => self.hide_note(id, true),
-                "appearance" => self.open_inspector(target, id)?,
+                "hide" => self.hide_note(id, false),
+                "export" => self.export_markdown(id)?,
+                "trash" => self.finish_trash_note(id, values.as_bool()),
+                "appearance" => self.open_inspector(target, id, values["confirmDelete"] == true)?,
                 "new" => self.new_note(target, Some(id))?,
                 "paste" => return Ok(json!(platform::clipboard_text(platform::hwnd(&self.views[&key].window)))),
                 "drag" => self.drag_call(key, id, &values),
                 _ => {}
             },
-            Role::Appearance(id) => match action {
+            Role::Appearance { id, .. } => match action {
                 "style" => {
                     self.store.get_mut(id).unwrap().appearance.apply(&values);
                     self.changed(None);
@@ -437,7 +446,11 @@ impl App {
                     self.refresh_panel();
                 }
                 "hide" => self.hide_note(id, false),
-                "trash" => self.trash_note(id),
+                "trash-status" => return Ok(json!(self.store.get(id).map(Note::is_blank))),
+                "trash-confirm" => if let Some(blank) = values.as_bool() {
+                    self.trash_note(id, Some(blank));
+                    return Ok(json!(true));
+                },
                 "export" => self.export_markdown(id)?,
                 "new" => self.new_note(target, Some(id))?,
                 _ => {}
@@ -449,7 +462,7 @@ impl App {
                     "import" => { self.import_markdown(target)?; }
                     "export" => if let Some(id) = selected { self.export_markdown(id)?; },
                     "locate" => if let Some(id) = selected { self.locate(target, id)?; },
-                    "trash" => if let Some(id) = selected { self.trash_note(id); },
+                    "trash" => if let Some(id) = selected { self.trash_note(id, None); },
                     "restore" => if let Some(note) = selected.and_then(|id| self.store.get_mut(id)) {
                         note.archived = false;
                         self.open_notes(target)?;
@@ -521,10 +534,24 @@ impl App {
         Ok(())
     }
 
-    fn trash_note(&mut self, id: Uuid) {
+    fn trash_note(&mut self, id: Uuid, expected_blank: Option<bool>) {
         let view = self.note_window(id).and_then(|key| self.views.get(&key)).filter(|view| view.ready);
-        if let Some(view) = view { view.update(json!({ "trashRequested": true })); }
-        else { self.hide_note(id, true); }
+        if let Some(view) = view { view.update(json!({ "trashRequested": true, "expectedBlank": expected_blank })); }
+        else { self.finish_trash_note(id, expected_blank); }
+    }
+
+    fn finish_trash_note(&mut self, id: Uuid, expected_blank: Option<bool>) {
+        let Some(note) = self.store.get(id) else { return; };
+        let blank = note.is_blank();
+        if expected_blank.is_some_and(|expected| expected != blank) {
+            if let Some(view) = self.inspector.and_then(|key| self.views.get(&key))
+                .filter(|view| matches!(view.role, Role::Appearance { id: owner, .. } if owner == id))
+            {
+                view.update(json!({ "trashStatus": blank }));
+            }
+            return;
+        }
+        self.hide_note(id, true);
     }
 
     fn hide_note(&mut self, id: Uuid, archived: bool) {

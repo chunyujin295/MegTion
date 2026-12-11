@@ -11,6 +11,13 @@ const root = document.getElementById('app');
 const api = window.magtion;
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 const themeOptions = [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']];
+const newNoteCommand = { name: 'new', label: '新增便签', glyph: 'plus', key: 'n', shortcut: 'Ctrl+N' };
+const noteCommands = [
+  newNoteCommand,
+  { name: 'export', label: '导出 Markdown…', glyph: 'file-down', key: 'e', shortcut: 'Ctrl+Shift+E', shift: true },
+  { name: 'hide', label: '从桌面隐藏', glyph: 'eye-off', key: 'h', shortcut: 'Ctrl+Shift+H', shift: true },
+  { name: 'trash', label: '删除便签', glyph: 'trash-2', key: 'delete', shortcut: 'Ctrl+Shift+Delete', shift: true }
+];
 let themeMode = 'system';
 
 function applyTheme() {
@@ -542,7 +549,7 @@ function noteUi(model) {
     }
     if (update.trashRequested) {
       flush();
-      action('trash');
+      action('trash', update.expectedBlank);
       return;
     }
     if (update.note) note = { ...note, folded: update.note.folded };
@@ -553,6 +560,12 @@ function noteUi(model) {
     if (update.focusTitle && !note.folded) { title.focus(); title.select(); }
   });
   style();
+  return command => {
+    if (preparingDataSwitch) return;
+    flush();
+    if (command === 'trash') action('appearance', { confirmDelete: true });
+    else action(command);
+  };
 }
 
 function setDrag(handle, edge, canStart = () => true) {
@@ -579,18 +592,66 @@ function inspectorUi(model) {
   const options = element('div', 'inspector-content');
   options.append(appearanceControls(model.note.appearance, patch => action('style', patch)));
   const footer = element('div', 'inspector-actions');
-  const add = button('新增便签', () => action('new'), { glyph: 'plus' });
-  add.title = '新增便签（Ctrl+N）';
-  add.setAttribute('aria-keyshortcuts', 'Control+N');
-  footer.append(
-    add,
-    button('导出 Markdown…', () => action('export'), { glyph: 'file-down' }),
-    button('从桌面隐藏', () => action('hide'), { glyph: 'eye-off' }),
-    button('移到回收站', () => action('trash'), { glyph: 'trash-2' })
-  );
+  const dialog = element('dialog', 'trash-confirmation');
+  const title = element('h2', '', '删除便签');
+  title.id = 'trash-confirmation-title';
+  const message = element('p');
+  message.id = 'trash-confirmation-message';
+  message.setAttribute('aria-live', 'polite');
+  dialog.setAttribute('aria-labelledby', title.id);
+  dialog.setAttribute('aria-describedby', message.id);
+  const choices = element('div', 'confirm-actions');
+  let expectedBlank;
+  let checking = false;
+  const cancel = button('否', () => dialog.close());
+  cancel.autofocus = true;
+  const confirm = button('是', async () => {
+    confirm.disabled = cancel.disabled = true;
+    if (await action('trash-confirm', expectedBlank) !== true) {
+      confirm.disabled = cancel.disabled = false;
+      cancel.focus();
+    }
+  }, { className: 'danger' });
+  dialog.addEventListener('cancel', event => {
+    if (confirm.disabled) event.preventDefault();
+  });
+  choices.append(cancel, confirm);
+  dialog.append(title, message, choices);
+
+  function showConfirmation(blank) {
+    expectedBlank = blank;
+    message.textContent = blank ? '这是空白便签，将直接删除。是否同意？' : '是否将此便签移入回收站？';
+    confirm.disabled = cancel.disabled = false;
+    if (!dialog.open) dialog.showModal();
+    cancel.focus();
+  }
+
+  async function runCommand(command) {
+    if (command !== 'trash') return action(command);
+    if (checking || dialog.open) return;
+    checking = true;
+    const blank = await action('trash-status');
+    checking = false;
+    if (typeof blank === 'boolean') showConfirmation(blank);
+  }
+
+  for (const { name, label, glyph, shortcut } of noteCommands) {
+    const item = button(label, () => runCommand(name), { glyph });
+    item.title = `${label}（${shortcut}）`;
+    item.setAttribute('aria-keyshortcuts', shortcut.replace('Ctrl', 'Control'));
+    const hint = element('kbd', '', shortcut);
+    hint.ariaHidden = 'true';
+    item.append(hint);
+    footer.append(item);
+  }
   options.append(footer);
-  frame.append(options);
+  frame.append(options, dialog);
   root.append(frame);
+  api.watch(update => {
+    if (typeof update.trashStatus === 'boolean' && dialog.open) showConfirmation(update.trashStatus);
+  });
+  if (model.confirmDelete) runCommand('trash');
+  return runCommand;
 }
 
 function windowHeader(label, small = false) {
@@ -862,14 +923,18 @@ async function initialize() {
     if (theme !== undefined) setTheme(theme);
   });
   document.body.dataset.kind = model.kind;
-  if (model.kind === 'note') noteUi(model);
-  else if (model.kind === 'appearance') inspectorUi(model);
+  let runCommand = action;
+  if (model.kind === 'note') runCommand = noteUi(model);
+  else if (model.kind === 'appearance') runCommand = inspectorUi(model);
   else panelUi(model);
+  const commands = model.kind === 'panel' ? [newNoteCommand] : noteCommands;
   document.addEventListener('keydown', event => {
-    if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing || event.key.toLowerCase() !== 'n') return;
+    if (!event.ctrlKey || event.altKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
+    const command = commands.find(({ key, shift }) => key === event.key.toLowerCase() && Boolean(shift) === event.shiftKey);
+    if (!command) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) action('new');
+    if (!event.repeat && !document.querySelector('.trash-confirmation[open]')) runCommand(command.name);
   }, true);
   await api.send('ready');
 }
