@@ -2,7 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('打包入口适用于 Windows x64。');
+if (process.argv.includes('--deb') && process.platform !== 'linux') throw new Error('请在 Linux x64 下构建 Debian 安装包。');
+if (process.platform === 'linux') {
+  run(process.execPath, ['tools/build.mjs']);
+  await import('./package.mjs');
+  process.exit(0);
+}
+if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('打包入口适用于 Windows x64 和 Linux x64。');
 const version = readFileSync('native/Cargo.toml', 'utf8').match(/^version\s*=\s*"([^"]+)"/m)[1];
 const portable = resolve('artifacts', 'MagTion-' + version + '-win-x64');
 const zip = portable + '.zip';

@@ -275,6 +275,7 @@ button.primary:hover { background: var(--accent-hover); }
 .small-header .mark { width: 18px; height: 18px; }
 .panel-nav { display: flex; gap: 4px; flex: none; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
 .panel-nav button, .library-tabs button { border-color: transparent; }
+.panel-nav .quit-app { margin-inline-start: auto; }
 .panel-nav button[aria-pressed=true], .library-tabs button[aria-pressed=true] {
   color: var(--accent); font-weight: 600; background: var(--subtle);
 }

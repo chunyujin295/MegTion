@@ -5,19 +5,29 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { Store, appearance, isBlank } = require('./state.cjs');
-const native = require('./native.cjs');
+const linux = process.platform === 'linux';
+const native = linux ? require('./linux.cjs') : require('./native.cjs');
 
 const appDir = app.isPackaged ? path.dirname(process.execPath) : path.resolve(__dirname, '..');
 const smoke = !app.isPackaged && process.argv.includes('--smoke');
-const dataDir = smoke && process.env.MAGTION_SMOKE_DATA
-  ? path.resolve(process.env.MAGTION_SMOKE_DATA) : path.join(appDir, 'data');
+const defaultDataDir = linux
+  ? path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local', 'share'), 'magtion')
+  : path.join(appDir, 'data');
+const dataDir = smoke
+  ? path.resolve(process.env.MAGTION_SMOKE_DATA || fs.mkdtempSync(path.join(app.getPath('temp'), 'magtion-smoke-')))
+  : defaultDataDir;
+const loginItem = linux && require('./autostart.cjs').autostart(
+  smoke ? path.join(dataDir, 'config') : app.getPath('appData'),
+  app.isPackaged ? [path.join(appDir, 'MagTion')] : [process.execPath, '--ozone-platform=x11', app.getAppPath()]
+);
 const uiFile = path.join(app.getAppPath(), 'dist', 'index.html');
 const uiUrl = pathToFileURL(uiFile).href;
-const iconPath = path.join(app.getAppPath(), 'dist', 'MagTion.ico');
-fs.mkdirSync(dataDir, { recursive: true });
+const iconPath = path.join(app.getAppPath(), 'dist', linux ? 'MagTion.png' : 'MagTion.ico');
+fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 app.setName('MagTion');
 app.setPath('userData', path.join(dataDir, 'runtime'));
-app.setAppUserModelId('MagTion.Desktop');
+if (linux) app.setDesktopName('magtion.desktop');
+else app.setAppUserModelId('MagTion.Desktop');
 
 const notes = new Map();
 const senders = new Map();
@@ -30,6 +40,7 @@ let pendingFocus;
 let dragState;
 let renderSyncQueued = false;
 let hotkey = false;
+let x11;
 
 const displayName = note => note.title.trim() || '未命名便签';
 const noteIsOnDesktop = note => !note.hidden && !note.archived;
@@ -44,7 +55,8 @@ async function safeFlush() {
   if (!store) return;
   try { await store.flush(); }
   catch (error) {
-    tray?.displayBalloon({ title: 'MagTion 未能保存便签', content: error.message.slice(0, 240) });
+    if (linux) dialog.showErrorBox('MagTion 未能保存便签', error.message);
+    else tray?.displayBalloon({ title: 'MagTion 未能保存便签', content: error.message.slice(0, 240) });
   }
 }
 
@@ -63,7 +75,7 @@ function library() {
 
 function refreshPanel() {
   if (panel?.isVisible())
-    update(panel, { library: library(), preferences: store.preferences, startup: getStartup(), activeHotkey: hotkey });
+    update(panel, { library: library(), preferences: store.preferences, activeHotkey: hotkey });
 }
 
 function updateNoteFont() {
@@ -77,7 +89,20 @@ function updateTheme() {
 }
 
 function getStartup() {
-  return app.isPackaged && app.getLoginItemSettings().openAtLogin;
+  if (!linux) return app.isPackaged && app.getLoginItemSettings().openAtLogin;
+  try { return loginItem.enabled(); }
+  catch (error) { console.error(error.message); return false; }
+}
+
+function setStartup(enabled) {
+  try {
+    if (linux) loginItem.setEnabled(enabled);
+    else if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: enabled });
+  } catch (error) {
+    dialog.showErrorBox('无法更改开机自启动', error.message);
+  }
+  update(panel, { startup: getStartup() });
+  refreshTray();
 }
 
 function workFor(bounds) { return screen.getDisplayMatching(bounds).workArea; }
@@ -153,6 +178,15 @@ function ensureNote(note) {
     resizable: false, minimizable: false, maximizable: false, fullscreenable: false
   }, note);
   notes.set(note.id, context);
+  if (linux) {
+    context.window.on('show', () => x11.setBelow(context.window, true));
+    context.window.on('blur', () => x11.setBelow(context.window, true));
+    context.window.on('close', event => {
+      if (quitting) return;
+      event.preventDefault();
+      hideNote(note, false);
+    });
+  }
   context.window.on('focus', queueReconcile);
   context.window.on('blur', queueReconcile);
   context.window.on('minimize', queueReconcile);
@@ -178,6 +212,7 @@ function queueReconcile() {
 }
 
 function desktopForeground() {
+  if (linux) return 'desktop';
   // The tray's menu is a temporary foreground window. Keep the state of its owner.
   return native.foregroundKind(desktopHandles(), foreground);
 }
@@ -188,7 +223,7 @@ function reconcile() {
     closeInspector();
     stopDrag(false);
     for (const { window } of notes.values())
-      if (!window.isDestroyed() && (window.isVisible() || native.visible(window))) window.hide();
+      if (!window.isDestroyed() && (window.isVisible() || (!linux && native.visible(window)))) window.hide();
     return;
   }
   for (const note of store.notes.values()) {
@@ -196,6 +231,25 @@ function reconcile() {
     const context = ensureNote(note);
     const window = context.window;
     if (!context.ready || window.isDestroyed()) continue;
+    if (linux) {
+      if (!window.isVisible()) window.showInactive();
+      if (context.reveal) {
+        // A newly requested note may be covered by another application.
+        context.reveal = false;
+        x11.setBelow(window, false);
+        window.focus();
+        // GNOME may deny focus to a background application. In that case
+        // there will be no blur event to restore the desktop layer.
+        setTimeout(() => {
+          if (!quitting && !window.isDestroyed() && !window.isFocused()) x11.setBelow(window, true);
+        }, 500);
+        if (pendingFocus === note.id) {
+          pendingFocus = undefined;
+          update(window, { focusTitle: true });
+        }
+      }
+      continue;
+    }
     const needsShow = !window.isVisible() || !native.visible(window);
     if (!window.isVisible()) window.showInactive();
     // Explorer can minimize or cloak a HWND while Chromium still considers it shown.
@@ -215,7 +269,8 @@ function showOnDesktop(note, focusTitle = false) {
   note.hidden = false;
   save();
   if (focusTitle) pendingFocus = note.id;
-  ensureNote(note);
+  const context = ensureNote(note);
+  if (linux) context.reveal = true;
   // Decide while the panel is still foreground. Hide it after asking Explorer to
   // show the desktop, so closing the panel cannot reverse an existing Win+D state.
   const mustReveal = desktopForeground() === 'application';
@@ -304,7 +359,7 @@ function openPanel(view = 'library') {
     const context = senders.get(panel.webContents.id);
     context.view = view;
     if (context.ready) { panel.show(); panel.focus(); }
-    update(panel, { view });
+    update(panel, { view, startup: getStartup() });
     refreshPanel();
   }
 }
@@ -316,7 +371,7 @@ function openInspector(context, confirmDelete) {
   }
   closeInspector();
   const origin = context.window.getBounds();
-  const bounds = fit({ x: origin.x + origin.width - 264, y: origin.y + 48, width: 264, height: 388 },
+  const bounds = fit({ x: origin.x + origin.width - 264, y: origin.y + 48, width: 264, height: linux ? 436 : 388 },
     workFor(origin), 120, 100);
   const next = createWindow('appearance', {
     ...bounds, resizable: false, skipTaskbar: true, hasShadow: true,
@@ -384,6 +439,8 @@ function refreshTray() {
       hiddenAll = !hiddenAll; refreshTray(); queueReconcile();
     } },
     { type: 'separator' },
+    ...(linux ? [{ label: '开机自启动', type: 'checkbox', checked: getStartup(),
+      click: item => setStartup(item.checked) }] : []),
     { label: '设置', click: () => openPanel('settings') },
     { label: '退出 MagTion', click: () => app.quit() }
   ]));
@@ -412,6 +469,7 @@ async function importMarkdown(owner) {
   }
   if (skipped.length) dialog.showErrorBox('部分文件无法读取', skipped.join('\n'));
   if (last && !owner) showOnDesktop(last);
+  else if (last && linux) queueReconcile();
 }
 
 async function exportMarkdown(note, owner) {
@@ -446,7 +504,7 @@ async function importOld(owner) {
 }
 
 function loadOld(directory) {
-  return store.importLibrary(directory, bounds => screen.screenToDipRect(null, bounds));
+  return store.importLibrary(directory, linux ? undefined : bounds => screen.screenToDipRect(null, bounds));
 }
 
 function allowContext(event) {
@@ -460,10 +518,10 @@ ipcMain.handle('magtion:init', event => {
   const context = allowContext(event);
   if (context.kind === 'note') return { kind: 'note', note: context.note, wallpaper: wallpaperInfo(context), noteFont: store.preferences.noteFont, theme: store.preferences.theme };
   if (context.kind === 'appearance') return {
-    kind: 'appearance', note: context.note, confirmDelete: context.confirmDelete, theme: store.preferences.theme
+    kind: 'appearance', note: context.note, confirmDelete: context.confirmDelete, theme: store.preferences.theme, linux
   };
   return { kind: 'panel', view: context.view, library: library(), preferences: store.preferences,
-    startup: getStartup(), startupAvailable: app.isPackaged, dataDir, activeHotkey: hotkey, fontFamilies: native.fontFamilies() };
+    startup: getStartup(), startupAvailable: linux || app.isPackaged, linux, dataDir, activeHotkey: hotkey, fontFamilies: native.fontFamilies() };
 });
 
 ipcMain.handle('magtion:action', async (event, action, values) => {
@@ -493,7 +551,7 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
   }
   if (action === 'new') { newNote(note); return; }
   if (kind === 'note') {
-    if (action === 'body' && typeof values === 'string') { note.body = values; save(note); }
+    if (action === 'body' && typeof values === 'string') { note.body = values; save(note); refreshPanel(); }
     if (action === 'title' && typeof values === 'string') {
       note.title = values.slice(0, 120); window.setTitle(displayName(note)); save(); refreshPanel();
     }
@@ -506,6 +564,7 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
     return;
   }
   if (kind === 'appearance') {
+    if (linux && action === 'library') openPanel();
     if (action === 'style') applyAppearance(note, values);
     if (action === 'hide') hideNote(note, false);
     if (action === 'trash-status') return isBlank(note);
@@ -532,7 +591,8 @@ ipcMain.handle('magtion:action', async (event, action, values) => {
     }
     save();
   }
-  if (action === 'startup' && app.isPackaged) app.setLoginItemSettings({ openAtLogin: values === true });
+  if (linux && action === 'quit') app.quit();
+  if (action === 'startup' && typeof values === 'boolean') setStartup(values);
   const selected = store.notes.get(values?.id);
   if (!selected) return;
   if (action === 'locate' && !selected.archived) showOnDesktop(selected);
@@ -605,8 +665,14 @@ ipcMain.on('magtion:drag', (event, phase, detail) => {
 });
 
 async function setup() {
+  if (linux) {
+    x11 = native.openDisplay();
+    process.on('SIGINT', () => app.quit());
+    process.on('SIGTERM', () => app.quit());
+    app.on('will-quit', () => x11.close());
+  }
   store = new Store(dataDir);
-  if (!store.firstRun && store.version !== 2) {
+  if (!linux && !store.firstRun && store.version !== 2) {
     for (const note of store.notes.values())
       if (note.bounds) note.bounds = screen.screenToDipRect(null, note.bounds);
     store.mark();
@@ -615,7 +681,7 @@ async function setup() {
   if (store.firstRun && !store.notes.size && !smoke) {
     const sibling = path.join(appDir, '..', 'MagTion-0.1.0-win-x64', 'data');
     const fromWorkspace = path.join(appDir, 'artifacts', 'MagTion-0.1.0-win-x64', 'data');
-    for (const candidate of [sibling, fromWorkspace]) {
+    for (const candidate of linux ? [] : [sibling, fromWorkspace]) {
       if (!fs.existsSync(path.join(candidate, 'state.json'))) continue;
       try { loadOld(candidate); break; } catch (error) { console.error(error.message); }
     }
@@ -624,18 +690,21 @@ async function setup() {
     await safeFlush();
   }
 
-  tray = new Tray(nativeImage.createFromPath(iconPath));
+  const icon = nativeImage.createFromPath(iconPath);
+  tray = new Tray(linux ? icon.resize({ width: 24 }) : icon);
   tray.setToolTip('MagTion 桌面便签');
   tray.on('click', () => openPanel());
   hotkey = globalShortcut.register('Control+Alt+N', () => {
-    const active = native.foregroundHandle();
-    const context = [...senders.values()].find(item => !item.window.isDestroyed() && native.handleOf(item.window) === active);
+    const active = BrowserWindow.getFocusedWindow();
+    const context = active && senders.get(active.webContents.id);
     newNote(context?.note);
   });
   refreshTray();
-  try { disposeWatcher = native.watchForeground(queueReconcile); }
-  catch (error) { console.error('Foreground event subscription:', error.message); }
-  fallback = setInterval(queueReconcile, 160);
+  if (!linux) {
+    try { disposeWatcher = native.watchForeground(queueReconcile); }
+    catch (error) { console.error('Foreground event subscription:', error.message); }
+    fallback = setInterval(queueReconcile, 160);
+  }
   const displayChanged = () => {
     wallpaper = undefined;
     for (const context of notes.values()) {
@@ -646,16 +715,20 @@ async function setup() {
   };
   for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(event, displayChanged);
   reconcile();
-  if (smoke) require('../tests/electron/smoke.cjs')({ app, BrowserWindow, notes, store, addNote, openPanel,
+  if (linux && !smoke && !process.argv.includes('--autostart')) openPanel();
+  if (smoke) require(linux ? '../tests/electron/linux-smoke.cjs' : '../tests/electron/smoke.cjs')({ app, BrowserWindow, notes, store, addNote, openPanel,
     getPanel: () => panel, getInspector: () => inspector, native, queueReconcile, showOnDesktop, resizeBounds });
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (store) openPanel(); });
+  app.on('second-instance', (_, argv) => {
+    if (store && !(linux && argv.includes('--autostart'))) openPanel();
+  });
   app.on('window-all-closed', () => {});
   app.whenReady().then(setup).catch(error => {
-    dialog.showErrorBox('MagTion 启动失败', error.stack || error.message);
+    if (smoke) console.error(error);
+    else dialog.showErrorBox('MagTion 启动失败', error.stack || error.message);
     app.exit(1);
   });
 }

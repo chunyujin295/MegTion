@@ -737,6 +737,7 @@ function inspectorUi(model) {
     footer.append(item);
   }
   options.append(footer);
+  if (model.linux) footer.append(button('所有便签', () => action('library'), { glyph: 'list' }));
   frame.append(options, dialog);
   root.append(frame);
   api.watch(update => {
@@ -797,6 +798,7 @@ function panelUi(initial) {
   const listTab = button('所有便签', () => goTo('library'), { glyph: 'list' });
   const settingsTab = button('设置', () => goTo('settings'), { glyph: 'settings' });
   nav.append(listTab, settingsTab);
+  if (model.linux) nav.append(button('退出 MagTion', () => action('quit'), { className: 'quit-app' }));
   const surface = element('div', 'panel-content');
   const status = element('div', 'panel-status');
   status.setAttribute('role', 'status');
@@ -904,7 +906,14 @@ function panelUi(initial) {
     const box = element('div', 'settings-view');
     const general = element('section', 'settings-section');
     general.append(element('h2', '', '通用'));
-    if (model.startupAvailable) general.append(toggle('随 Windows 启动', model.startup, checked => action('startup', checked)));
+    if (model.startupAvailable) {
+      const startup = toggle(model.linux ? '开机自启动' : '随 Windows 启动', model.startup, checked => {
+        model.startup = checked;
+        action('startup', checked);
+      }, model.linux ? '登录桌面时自动恢复便签并在托盘运行' : undefined);
+      startup.querySelector('input').name = 'startup';
+      general.append(startup);
+    }
     general.append(toggle('拖动时吸附到网格', model.preferences.snap, checked => {
       model.preferences.snap = checked; action('preferences', { snap: checked });
     }));
@@ -992,6 +1001,10 @@ function panelUi(initial) {
     const hasSearchFocus = document.activeElement?.type === 'search';
     const caret = hasSearchFocus ? document.activeElement.selectionStart : null;
     model = { ...model, ...update };
+    if ('startup' in update) {
+      const startup = surface.querySelector('input[name="startup"]');
+      if (startup) startup.checked = model.startup;
+    }
     if (update.dataMessage !== undefined) status.textContent = update.dataMessage;
     if (update.view) view = update.view;
     if (update.view || 'dataDir' in update || view === 'library') {

@@ -7,9 +7,10 @@
   "scripts": {
     "build": "node tools/build.mjs",
     "start": "node tools/start-native.mjs",
-    "start:electron": "npm run build && electron .",
+    "start:electron": "node tools/start-native.mjs --electron",
     "test": "node --test tests/electron/*.test.cjs",
-    "package": "node tools/package-native.mjs"
+    "package": "node tools/package-native.mjs",
+    "package:deb": "node tools/package-native.mjs --deb"
   },
   "dependencies": {
     "koffi": "3.5.0"

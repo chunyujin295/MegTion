@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=MagTion
+GenericName=Desktop Notes
+GenericName[zh_CN]=桌面便签
+Comment=Keep Markdown notes and tasks on your desktop
+Comment[zh_CN]=在桌面上记录 Markdown 便签和待办事项
+Exec=magtion
+TryExec=magtion
+Icon=magtion
+Terminal=false
+Categories=Office;
+Keywords=Notes;Markdown;Tasks;
+Keywords[zh_CN]=便签;笔记;待办;Markdown;
+StartupWMClass=magtion
