@@ -1,4 +1,8 @@
-"""Visible Windows smoke test. Uses temporary fixtures and desktop-owned test pixels."""
+"""Visible Windows smoke test. Uses temporary fixtures and desktop-owned test pixels.
+
+For the IME-only test, enable Chinese input before running, for example:
+python tests/native-desktop.py path/to/MagTion.exe --ime QingjianCandidateWindow
+"""
 import ctypes as C
 from ctypes import wintypes as W
 import json
@@ -25,6 +29,7 @@ def api(library, name, result, *arguments):
 
 
 foreground = api(user, "GetForegroundWindow", W.HWND)
+visible = api(user, "IsWindowVisible", W.BOOL, W.HWND)
 shell = api(user, "GetShellWindow", W.HWND)
 window_at = api(user, "WindowFromPoint", W.HWND, W.POINT)
 root_of = api(user, "GetAncestor", W.HWND, W.HWND, W.UINT)
@@ -184,11 +189,49 @@ def write_fixture(directory):
     }, ensure_ascii=False), encoding="utf-8")
 
 
+def verify_ime(pid, candidate_class):
+    def popup():
+        hwnd = None
+        while hwnd := find_after(None, hwnd, candidate_class, None):
+            if visible(hwnd):
+                return rect(hwnd)
+
+    def press(card, key):
+        assert foreground() == card, "Test note lost focus"
+        keyboard(key, 0, 0, 0)
+        keyboard(key, 0, 2, 0)
+
+    cards = [wait(title, lambda: named_window("MagTionDesktopCard", title, pid))
+             for title in ("今日清单", "Smoke backdrop")]
+    for card in cards:
+        wait("WebView ready", lambda: visible(card))
+    for i in range(20):
+        card = cards[i % 2]
+        left, top, _, _ = rect(card)
+        scale = get_dpi(card) / 96
+        x, y = left + round(56 * scale), top + round(68 * scale)
+        # Briefly expose only the fixture, without activating it before the click.
+        wait("exposed test note", lambda: set_pos(card, -1, 0, 0, 0, 0, 0x413) and hit(x, y) == card)
+        click(x, y)
+        wait("focused test note", lambda: foreground() == card)
+        time.sleep(.12)
+        press(card, ord("N"))
+        try:
+            pos = wait("IME candidate window", popup, duration=2)
+            assert abs(pos[0] - x) < 90 * scale and abs(pos[1] - y) < 80 * scale, (
+                f"Visit {i + 1}: candidate at {pos}, expected near {(x, y)}")
+        finally:
+            press(card, 0x1B)
+        wait("composition dismissed", lambda: not popup())
+    print("PASS: IME candidates followed 20 alternating note clicks", flush=True)
+
+
 def main():
     original = foreground()
     original_cursor = W.POINT()
     get_cursor(C.byref(original_cursor))
-    restore_desktop = class_of(original) not in {"WorkerW", "Progman"}
+    ime = sys.argv[3] if sys.argv[2:3] == ["--ime"] else None
+    restore_desktop = not ime and class_of(original) not in {"WorkerW", "Progman"}
     ordinary = None
     process = None
     directory = Path(tempfile.mkdtemp(prefix="magtion-native-smoke-"))
@@ -199,6 +242,9 @@ def main():
             desktop()
             wait("Windows desktop before start", lambda: class_of(foreground()) in {"WorkerW", "Progman"})
         process = subprocess.Popen([sys.argv[1], "--data-dir", str(directory)], creationflags=subprocess.CREATE_NO_WINDOW)
+        if ime:
+            verify_ime(process.pid, ime)
+            return
         card = wait("Rust/WebView2 card constructed", lambda: named_window("MagTionDesktopCard", "今日清单", process.pid))
         backing = wait("native acrylic backing constructed", lambda: window("MagTionFrostBacking", process.pid))
         left, top, right, bottom = rect(card)

@@ -243,6 +243,7 @@ impl App {
                 }
             })
             .with_url(PAGE).build(&window)?;
+        platform::defer_webview_focus(platform::hwnd(&window));
         self.views.insert(id, View { web, frost: None, window, role, ready: false });
         Ok(id)
     }

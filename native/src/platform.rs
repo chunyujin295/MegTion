@@ -175,6 +175,33 @@ pub(crate) fn focus_if_exposed(window: HWND) {
     if exposed(window) { unsafe { SetForegroundWindow(window) }; }
 }
 
+// Install after Wry so its synchronous MoveFocus runs outside the activation
+// sequence. Otherwise switching between views can detach the IME from the
+// caret (MicrosoftEdge/WebView2Feedback#5799, tauri-apps/wry#1924).
+pub(crate) fn defer_webview_focus(window: HWND) {
+    const WM_FORWARD_FOCUS: u32 = WM_APP + 1;
+
+    unsafe extern "system" fn focus_proc(
+        window: HWND, message: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize,
+    ) -> LRESULT {
+        unsafe {
+            match message {
+                WM_SETFOCUS if PostMessageW(window, WM_FORWARD_FOCUS, wp, lp) != 0 => 0,
+                WM_FORWARD_FOCUS => {
+                    // A click may already have focused a child or another note.
+                    if GetFocus() != window { return 0; }
+                    DefSubclassProc(window, WM_SETFOCUS, wp, lp)
+                }
+                _ => DefSubclassProc(window, message, wp, lp),
+            }
+        }
+    }
+
+    if unsafe { SetWindowSubclass(window, Some(focus_proc), 63, 0) } == 0 {
+        eprintln!("无法延后 WebView 焦点切换，保留默认输入行为");
+    }
+}
+
 fn class_of(window: HWND) -> String {
     let mut name = [0u16; 96];
     let size = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) }.max(0);
